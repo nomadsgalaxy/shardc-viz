@@ -10,7 +10,7 @@
 <header><div class="brand"><span class="brand-mark">s</span><div><h1>shardc <span>Build cluster</span></h1><p>Distributed Rust compilation</p></div></div><span id="conn" role="status">Connecting…</span></header>
 <main>
   <div class="build-row">
-    <section id="build" class="panel clickable" data-kind="client" data-id="client" role="button" tabindex="0" aria-label="Build details"></section>
+    <section id="build" aria-label="Running builds"></section>
     <section id="history" class="panel" aria-label="Recent builds"><h2>Recent builds</h2><div id="history-bars"></div></section>
   </div>
   <section id="stats" aria-label="Cluster totals"></section>
@@ -23,14 +23,17 @@
     <div id="offline" aria-label="Offline workers"></div>
     <div class="legend map-legend"><span><i class="free-key"></i>Available</span><span><i style="background:var(--running)"></i>Compiling</span><span><i style="background:var(--over)"></i>Past expected</span><span><i style="background:var(--hit)"></i>Cached result</span><span><i class="offline-key"></i>Offline</span></div>
   </section>
+  <div class="side">
+  <section id="queue" class="panel" aria-label="Build queue" hidden></section>
   <section id="job-list" class="panel jobs-panel">
     <div id="jobs-head"><h2>Compile jobs <span id="job-count"></span></h2>
       <label><input type="checkbox" id="show-done"> Include finished jobs</label></div>
     <p class="jobs-note">Elapsed / expected time, not compiler progress. Cache hits are counted in the build above.</p><div id="jobs"></div>
   </section>
   </div>
+  </div>
   <details class="panel fold" id="build-timeline" open>
-    <summary><h2>Timeline of this build</h2><span id="timeline-sum" class="dim small"></span></summary>
+    <summary><h2>Timeline of this build</h2><span id="timeline-tabs"></span><span id="timeline-sum" class="dim small"></span></summary>
     <div id="timeline-wrap"><canvas id="timeline" aria-label="Timeline: one lane per job, grouped by worker"></canvas></div>
     <div class="legend"><span><i style="background:var(--running)"></i>running</span><span><i style="background:var(--over)"></i>past its expected time</span>
       <span><i style="background:var(--done)"></i>done</span><span><i style="background:var(--failed)"></i>failed</span>

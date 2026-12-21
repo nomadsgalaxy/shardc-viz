@@ -58,7 +58,7 @@
   function update(){
     measure();
     if(S && S.at!==lastAt) {
-      const current = new Map((S.jobs||[]).filter(j=>j.state==="running").map(j=>[j.id,j]));
+      const current = new Map((S.jobs||[]).filter(j=>j.state==="running" && !j.local).map(j=>[j.id,j]));
       if(previous && !downSince && !reduced.matches && !compact.matches && !document.hidden) {
         for(const [id,j] of current) if(!previous.has(id)) flights.push({worker:j.worker,start:performance.now(),colour:colours.running});
         for(const [id,j] of previous) if(!current.has(id)) {
