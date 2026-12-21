@@ -17,7 +17,12 @@ let S = null, sel = null, downSince = 0;
 const nowS = () => Date.now()/1000;
 const elapsed = j => (j.end ?? nowS()) - j.start;
 const isOver = j => j.state==="running" && j.expected && elapsed(j) > j.expected;
-const buildJobs = () => (S?.jobs||[]).filter(j => S.build && j.build === S.build.id);
+// older finished jobs of the build come as compact spans; they get the fields the timeline and drawer read
+const spanJobs = () => (S?.spans||[]).map(([crate,worker,start,end,state,slots]) =>
+  ({ id:`span:${crate}|${worker}|${start}`, crate, worker, start, end, state, slots, kind:"rust", attempt:1, build:S.build?.id }));
+const allJobs = () => [...(S?.jobs||[]), ...spanJobs()];
+const buildJobs = () => allJobs().filter(j => S.build && j.build === S.build.id);
+const OFFLINE_FOLD = 3600;  // workers offline longer than this fold into one row of chips
 
 // ---------- data shaping ----------
 function workerList(){
@@ -40,7 +45,7 @@ function render(){
   const focusKey = focused?.dataset.kind ? {kind:focused.dataset.kind,id:focused.dataset.id} : null;
   document.querySelector(".jobs-note").textContent = downSince ? "Connection interrupted. These are the last known jobs; their current state is unknown." : "Elapsed / expected time, not compiler progress. Cache hits are counted in the build above.";
   $("map-status").textContent = downSince ? "Connection interrupted" : S.build && !S.build.end ? "Build running" : "Ready for the next build";
-  renderBuild(); renderStats(); renderNodes(); renderJobs(); renderTimeline(); renderEvents();
+  renderBuild(); renderHistory(); renderStats(); renderNodes(); renderJobs(); renderTimeline(); renderEvents();
   if (sel) renderDetails();
   if (focusKey && !focused.isConnected) {
     const root = sel ? $("details") : document;
@@ -55,7 +60,7 @@ function renderBuild(){
   const bj = buildJobs(), running = bj.filter(j=>j.state==="running").length;
   const pct = n => total ? Math.min(100, 100*n/Math.max(total, units+running)) : 0;
   el.innerHTML = `
-    <div><h2>${downSince ? "Last known build" : live ? "Build running" : "Last build"} · ${esc(b.command || "cargo command not seen on this host")}</h2>
+    <div><h2 class="oneline" title="${esc(b.command)}">${downSince ? "Last known build" : live ? "Build running" : "Last build"} · ${esc(b.command || "cargo command not seen on this host")}</h2>
       <span class="big">${units}${total ? " / ≈"+total : ""}</span> <span class="dim">units done${total ? "" : " (total unknown until this command has run once)"}</span></div>
     <div class="dim small" style="text-align:right">${live ? "elapsed" : "took"} ${dur((b.end ?? nowS()) - b.start)} · started ${clock(b.start)}<br>
       ${b.done} compiled on workers · ${b.hits} cache hits · ${running} running · ${b.failed} failed · ${b.lost} requeued</div>
@@ -65,28 +70,46 @@ function renderBuild(){
   el.dataset.id = "client";
 }
 
+// per-build cache hit rate: the coordinator's own counter misses most hits, so it's only in its drawer
+const hitRate = b => b && b.hits+b.misses ? Math.round(100*b.hits/(b.hits+b.misses))+"%" : "–";
+
 function renderStats(){
-  const st=S.status||{}, ov=S.overview||{}, u=S.usage||{};
+  const st=S.status||{}, ov=S.overview||{}, b=S.build;
   const ws = workerList(), on = ws.filter(w=>w.online);
   const slots = on.reduce((a,w)=>a+w.max,0), used = ov.ready_occupied_slots ?? on.reduce((a,w)=>a+(w.o?.occupied_slots||0),0);
-  const hits=+st.action_cache_hits||0, miss=+st.action_cache_misses||0;
-  const cells = [
-    ["workers online", downSince ? "Unknown" : `${on.length} / ${ws.length}`],
-    ["slots busy", downSince ? "–" : `${used} / ${slots}`],
-    ["jobs running", downSince ? "–" : (S.jobs||[]).filter(j=>j.state==="running").length],
-    ["queued", downSince ? "–" : ov.wait_queue_depth ?? "–"],
-    ["action cache hits", hits+miss ? `${(100*hits/(hits+miss)).toFixed(1)}%` : "–"],
-    ["jobs run · failed", u.jobs_executed!=null ? `${u.jobs_executed} · ${u.jobs_failed}` : "–"],
-    [`CAS · ${st.cas_blob_count??"–"} blobs`, st.cas_total_bytes!=null ? fmtB(+st.cas_total_bytes) : "–"],
-    ["remote CPU", u.remote_cpu_ms ? (u.remote_cpu_ms/36e5).toFixed(1)+" h" : "–"],
-  ];
-  $("stats").innerHTML = cells.map(([k,v])=>`<div class="stat"><b>${v}</b><span>${k}</span></div>`).join("");
+  const cell = (k,v,kind,id,cls="") => `<button class="stat${cls}" data-kind="${kind}" data-id="${esc(id)}"><b>${v}</b><span>${k}</span></button>`;
+  const logs = Object.entries(S.logs||{}).map(([n,l]) => cell(`${esc(n)} · last hour`, l.last_hour, "log", n, l.last_hour ? " warn-cell" : ""));
+  $("stats").innerHTML = [
+    cell("workers online", downSince ? "?" : `${on.length} / ${ws.length}`, "coord", "coord"),
+    cell("slots busy", downSince ? "–" : `${used} / ${slots}`, "coord", "coord"),
+    cell("queued", downSince ? "–" : ov.wait_queue_depth ?? "–", "coord", "coord", +ov.wait_queue_depth ? " warn-cell" : ""),
+    cell(b && !b.end ? "cache hits, this build" : "cache hits, last build", hitRate(b), "client", "client"),
+    cell("failed · requeued", b ? `${b.failed} · ${b.lost}` : "–", "client", "client", b?.failed ? " bad-cell" : ""),
+    ...logs,
+    cell("CAS", st.cas_total_bytes!=null ? fmtB(+st.cas_total_bytes) : "–", "coord", "coord"),
+  ].join("");
+}
+
+// the last builds as small bars: height is how long it took, green the share that came from the cache
+function renderHistory(){
+  const hs = (S.recent_builds||[]).slice(-20);
+  const max = Math.max(60, ...hs.map(h=>h.end-h.start));
+  $("history-bars").innerHTML = hs.map(h => {
+    const n = h.done+h.hits, took = h.end-h.start, hp = n ? 100*h.hits/n : 0;
+    const label = `${clock(h.start)} · ${dur(took)} · ${n} units, ${hitRate(h)} cache hits${h.failed?" · "+h.failed+" failed":""} · ${h.command||"command not seen"}`;
+    return `<button class="hbar${h.failed?" failed":""}${sel?.kind==="build"&&sel.id==String(h.id)?" selected":""}" data-kind="build" data-id="${h.id}" title="${esc(label)}" aria-label="${esc(label)}">
+      <i style="height:${Math.max(6, 100*took/max)}%"><u style="height:${hp}%"></u></i></button>`;
+  }).join("") || `<span class="dim small">Finished builds show up here.</span>`;
 }
 
 function renderNodes(){
   const st=S.status||{}, ov=S.overview||{}, b=S.build, cl=S.clients||[];
   const pick = (kind,id) => sel?.kind===kind && sel.id===id ? " selected" : "";
-  $("nodes").innerHTML = workerList().map(w => {
+  const all = workerList();
+  const folded = w => !w.online && !downSince && (nowS() - (seen[w.id].last||0)/1000) > OFFLINE_FOLD;
+  $("offline").innerHTML = all.some(folded) ? `<span class="dim small">Offline over an hour:</span> ` + all.filter(folded).map(w =>
+    `<button class="chip${pick("worker",w.id)}" data-kind="worker" data-id="${esc(w.id)}">${esc(w.id)} <span class="dim">${seen[w.id].last ? "seen "+ago(seen[w.id].last/1000) : "never seen"}</span></button>`).join("") : "";
+  $("nodes").innerHTML = all.filter(w => !folded(w)).map(w => {
     const occupied = Number(w.o?.occupied_slots || 0);
     const over = w.running.filter(isOver).reduce((sum,j)=>sum+Number(j.slots),0);
     const dropped = (S.events||[]).some(e=>e.worker_id===w.id && e.category==="worker_disconnect");
@@ -99,10 +122,10 @@ function renderNodes(){
         <span class="capacity"><b>${w.online?occupied:"–"}<span> / ${w.max}</span></b><span>slots busy</span></span>
         <span class="load-track" aria-hidden="true"><i style="width:${w.online?Math.min(100,occupied/w.max*100):0}%"></i></span>
       </button>
-      <div class="machine-jobs">${w.online && w.running.length ? w.running.slice(0,2).map(j=>`<button class="mini-job${isOver(j)?" over":""}${pick("job",j.id)}" data-kind="job" data-id="${esc(j.id)}"><span>${esc(j.crate)}</span><small>${dur(elapsed(j))}</small></button>`).join("")+(w.running.length>2?`<button class="more-jobs" data-kind="worker" data-id="${esc(w.id)}">+${w.running.length-2} more jobs</button>`:"") : `<span class="machine-idle">${downSince?"Waiting for connection":w.online?"Ready for work":seen[w.id].last?"Seen "+ago(seen[w.id].last/1000):"Not connected"}</span>`}</div>
+      <div class="machine-jobs">${w.online && w.running.length ? w.running.slice(0,2).map(j=>`<button class="mini-job${isOver(j)?" over":""}${pick("job",j.id)}" data-kind="job" data-id="${esc(j.id)}"><span>${esc(j.crate)}</span><small>${dur(elapsed(j))}</small></button>`).join("")+`<button class="more-jobs${w.running.length>2?"":" narrow-only"}" data-kind="worker" data-id="${esc(w.id)}"><span class="wide">+${w.running.length-2} more jobs</span><span class="narrow">${w.running.length} running</span></button>` : `<span class="machine-idle">${downSince?"Waiting for connection":w.online?"Ready for work":seen[w.id].last?"Seen "+ago(seen[w.id].last/1000):"Not connected"}</span>`}</div>
     </article>`;
   }).join("");
-  $("routes").innerHTML = `<button class="route-node client${pick("client","client")}" data-kind="client" data-id="client"><span class="route-label">Cargo client</span><span class="dim small">${cl.length?cl.map(c=>esc(c.command)).join("<br>"):"No local cargo process"}</span>${b?`<span class="small">${b.done+b.hits} units done · ${b.hits} cache hits</span>`:""}</button>
+  $("routes").innerHTML = `<button class="route-node client${pick("client","client")}" data-kind="client" data-id="client"><span class="route-label">Cargo client</span><span class="dim small oneline" title="${esc(cl.map(c=>c.command).join("\n"))}">${cl.length?esc(cl[0].command):"No local cargo process"}</span>${cl.length>1?`<span class="small">+${cl.length-1} more cargo running</span>`:""}${b?`<span class="small">${b.done+b.hits} units done · ${b.hits} cache hits</span>`:""}</button>
     <span class="route-arrow" aria-hidden="true">→</span>
     <button class="route-node coordinator${pick("coord","coord")}" data-kind="coord" data-id="coord"><span class="route-label">Coordinator <span class="${downSince?"bad":"online"}">${downSince?"Unavailable":"Online"}</span></span><span class="dim small">${downSince?"Waiting for connection":(ov.wait_queue_depth??0)+" queued · "+(ov.ready_occupied_slots??0)+" slots busy"}</span><span class="small">${st.cas_total_bytes!=null?"CAS "+fmtB(+st.cas_total_bytes):"Cache size unavailable"}</span></button>`;
   document.dispatchEvent(new Event("fleet-rendered"));
@@ -160,6 +183,7 @@ function renderTimeline(){
   const d = devicePixelRatio||1; cv.width=W*d; cv.height=H*d; cv.style.height=H+"px"; cv.style.width=W+"px"; ctx.setTransform(d,0,0,d,0,0);
   ctx.clearRect(0,0,W,H);
   ctx.font = `11px ${css("--font")}`;
+  $("timeline-sum").textContent = b && js.length ? `${js.length} remote jobs on ${ws.length} machines · ${dur((b.end ?? nowS())-b.start)}` : "";
   if (!b || !js.length) { ctx.fillStyle=css("--dim"); ctx.fillText("Nothing in this build yet.", 4, 24); return; }
   // leave room for expected finishes, but don't let one bad estimate squash the whole build
   const t0 = b.start, tn = b.end ?? nowS(), t1 = Math.max(tn, ...js.map(j=>Math.min(j.start+(j.expected||0), tn+(tn-t0)*0.25))), span = Math.max(10, t1-t0);
@@ -198,10 +222,21 @@ $("timeline").addEventListener("mousemove", ev => { const h=boxAt(ev), tip=$("ti
 $("timeline").addEventListener("mouseleave", () => $("tip").style.display="none");
 $("timeline").addEventListener("click", ev => { const h=boxAt(ev); if (h) { open("job", h.j.id); ev.stopPropagation(); } });
 
+// repeats of one message (numbers, ids and keys aside) on one worker collapse into one row with a count
+const evKey = e => [e.category, e.worker_id||"", e.crate_name||"", String(e.message).replace(/[0-9a-f]{8,}|\d+(\.\d+)?/gi, "#").slice(0,120)].join("|");
+function eventGroups(){
+  const g = new Map();
+  for (const e of S.events||[]) { const k = evKey(e); const x = g.get(k) || {key:k, list:[]}; x.list.push(e); g.set(k, x); }
+  return [...g.values()].sort((a,b)=>b.list.at(-1).unix_secs-a.list.at(-1).unix_secs);
+}
 function renderEvents(){
-  $("events").innerHTML = [...(S.events||[])].reverse().slice(0,40).map(e =>
-    `<div class="${esc(e.severity)}">${clock(e.unix_secs)}  ${e.worker_id?esc(e.worker_id)+" · ":""}${e.crate_name?esc(e.crate_name)+" · ":""}${esc(e.category)}: ${esc(e.message)}</div>`).join("")
-    || `<div>No warnings or errors from the coordinator.</div>`;
+  const gs = eventGroups(), logs = Object.entries(S.logs||{});
+  $("events-sum").textContent = `${(S.events||[]).length} events in ${gs.length} groups` + logs.map(([n,l])=>` · ${n} ${l.last_hour} in the last hour`).join("");
+  const row = (kind,id,cls,when,count,text) => `<button class="ev ${cls}" data-kind="${kind}" data-id="${esc(id)}"><span class="ev-n">${count}</span><span class="oneline">${text}</span><small>${when}</small></button>`;
+  $("events").innerHTML = logs.map(([n,l]) => row("log", n, l.last_hour?"warn":"", "last hour", l.last_hour, `<b>${esc(n)}</b> · ${esc(l.lines.at(-1)||"empty")}`)).join("")
+    + gs.map(x => { const e = x.list.at(-1);
+      return row("events", x.key, e.severity, clock(e.unix_secs), x.list.length+"×", `${e.worker_id?esc(e.worker_id)+" · ":""}${e.crate_name?esc(e.crate_name)+" · ":""}${esc(e.category)}: ${esc(e.message)}`); }).join("")
+    || `<div class="dim">No warnings or errors from the coordinator.</div>`;
 }
 
 // ---------- details drawer ----------
@@ -209,9 +244,9 @@ const dl = rows => `<dl>${rows.filter(r=>r[1]!==undefined && r[1]!==null && r[1]
 const jobLink = j => `<li><button data-kind="job" data-id="${esc(j.id)}">${esc(j.crate)}</button> <span class="dim">${j.state} · ${dur(elapsed(j))}${j.expected?" / "+dur(j.expected):""}</span></li>`;
 
 function detailsJob(id){
-  const j = (S.jobs||[]).find(j=>j.id===id);
+  const j = allJobs().find(j=>j.id===id);
   if (!j) return `<h3>Job gone</h3><p class="dim">It finished more than 15 minutes ago and has been dropped.</p>`;
-  const tries = (S.jobs||[]).filter(p=>p.crate===j.crate && p.build===j.build).sort((a,b)=>a.start-b.start);
+  const tries = allJobs().filter(p=>p.crate===j.crate && p.build===j.build).sort((a,b)=>a.start-b.start);
   return `<h3>${esc(j.crate)}</h3><span class="dim">${esc(j.kind)} job · ${esc(j.state)}${isOver(j)?", past its expected time":""}</span>` + dl([
     ["machine", `<button data-kind="worker" data-id="${esc(j.worker)}">${esc(j.worker)}</button>`],
     ["cache", "miss: compiled on a worker"],
@@ -222,7 +257,7 @@ function detailsJob(id){
     ["finished", j.end ? clock(j.end) : null],
     ["slots", j.slots],
     ["attempt", j.attempt + (j.retry_of ? ` <span class="dim">(after: ${esc(j.retry_of)})</span>` : "")],
-    ["job id", `<span class="small">${esc(j.id)}</span>`],
+    ["job id", j.id.startsWith("span:") ? null : `<span class="small">${esc(j.id)}</span>`],
   ]) + (tries.length>1 ? `<h2>All attempts in this build</h2><ul>${tries.map(jobLink).join("")}</ul>` : "")
      + (j.error ? `<h2>Error</h2><pre>${esc(j.error)}</pre>` : "");
 }
@@ -257,7 +292,7 @@ function detailsCoord(){
     ["up since", ov.coordinator_started_at_unix_secs ? `${clock(+ov.coordinator_started_at_unix_secs)} (${dur(nowS()-ov.coordinator_started_at_unix_secs)})` : null],
     ["queue", `${ov.wait_queue_depth ?? 0} waiting · ${ov.dispatchable_wait_queue_depth ?? 0} dispatchable`],
     ["slots busy", `${ov.ready_occupied_slots ?? 0} of ${ov.cluster_cores ?? "–"} cores`],
-    ["action cache", `${st.action_cache_entries ?? "–"} entries · ${hits} hits · ${miss} misses${hits+miss?` (${(100*hits/(hits+miss)).toFixed(1)}% hits)`:""}`],
+    ["action cache", `${st.action_cache_entries ?? "–"} entries · ${hits} hits · ${miss} misses${hits+miss?` (${(100*hits/(hits+miss)).toFixed(1)}% hits)`:""} <span class="dim">(the coordinator's counter; most hits are served before they reach it, so the build's own rate is the real one)</span>`],
     ["CAS", st.cas_total_bytes!=null ? `${fmtB(+st.cas_total_bytes)} in ${st.cas_blob_count} blobs${st.cas_max_bytes?" of "+fmtB(+st.cas_max_bytes):""}` : null],
     ["S3 CAS", +ov.s3_cas_bytes ? fmtB(+ov.s3_cas_bytes) : null],
     ["isolation", st.isolation_mode],
@@ -284,8 +319,30 @@ function detailsClient(){
     ((S.builds||[]).length ? `<h2>Reported builds</h2><ul>${S.builds.map(r=>`<li>${esc(r.command)} <span class="dim">${dur(r.wall_ms/1000)} · ${r.cache_hits}/${r.total_crates} hits</span></li>`).join("")}</ul>` : "");
 }
 
+function detailsLog(name){
+  const l = (S.logs||{})[name] || {lines:[]};
+  return `<h3>${esc(name)}</h3><span class="dim">${l.last_hour} lines in the last hour · newest first</span><pre class="log">${esc([...l.lines].reverse().join("\n")) || "empty"}</pre>`;
+}
+function detailsEvents(key){
+  const g = eventGroups().find(x=>x.key===key);
+  if (!g) return `<h3>Event gone</h3><p class="dim">It dropped out of the coordinator's last 60 events.</p>`;
+  const e = g.list.at(-1);
+  return `<h3>${esc(e.category)}</h3><span class="dim">${g.list.length} times${e.worker_id?" · "+esc(e.worker_id):""} · newest first</span>`
+    + `<ul>${[...g.list].reverse().map(x=>`<li class="${esc(x.severity)}">${clock(x.unix_secs)} <span class="dim">${esc(x.message)}</span></li>`).join("")}</ul>`;
+}
+function detailsBuild(id){
+  const h = (S.recent_builds||[]).find(h=>String(h.id)===String(id));
+  if (!h) return `<h3>Build gone</h3>`;
+  return `<h3>Build at ${clock(h.start)}</h3><span class="dim">${new Date(h.start*1000).toLocaleDateString()}</span>` + dl([
+    ["command", esc(h.command) || "not seen on this host"], ["took", dur(h.end-h.start)],
+    ["units done", h.done+h.hits], ["compiled remotely", h.done], ["cache hits", `${h.hits} (${hitRate(h)} of lookups)`],
+    ["failed", h.failed], ["requeued", h.lost],
+  ]);
+}
+
 function renderDetails(){
-  const f = { job:()=>detailsJob(sel.id), worker:()=>detailsWorker(sel.id), coord:detailsCoord, client:detailsClient }[sel.kind];
+  const f = { job:()=>detailsJob(sel.id), worker:()=>detailsWorker(sel.id), coord:detailsCoord, client:detailsClient,
+              log:()=>detailsLog(sel.id), events:()=>detailsEvents(sel.id), build:()=>detailsBuild(sel.id) }[sel.kind];
   $("details-body").innerHTML = f();
 }
 let returnFocus = null;
@@ -311,6 +368,9 @@ document.addEventListener("keydown", ev => {
 $("show-done").addEventListener("change", () => S && renderJobs());
 addEventListener("resize", () => S && renderTimeline());
 
+if (matchMedia("(max-width: 700px)").matches) for (const d of document.querySelectorAll("details.fold")) d.open = false;
+$("build-timeline").addEventListener("toggle", () => S && renderTimeline());
+
 // ---------- polling ----------
 async function poll(){
   const el=$("conn");
@@ -327,6 +387,6 @@ async function poll(){
     const msg = e instanceof TypeError ? "Can't reach the visualizer server. Retrying every second." : e.message;
     el.className="bad"; el.title=e.detail||""; el.textContent = msg+" (down "+dur((Date.now()-downSince)/1000)+")";
     S = {...(S||{}), ...(e.data||{}), ok:false}; render();
-  } finally { setTimeout(poll,1000); }
+  } finally { setTimeout(poll, document.hidden ? 5000 : 1000); }
 }
 poll();

@@ -42,6 +42,8 @@ SUMMARY_LOGS = dict(x.split("=", 1) for x in os.environ.get("VIZ_SUMMARY_LOGS", 
 KNOWN_WORKERS = {n: int(c) for n, c in (x.split(":", 1) for x in os.environ.get("VIZ_KNOWN_WORKERS", "").split(",") if ":" in x)}
 IDLE_END = 20       # seconds of no jobs and no cache traffic that end a build
 KEEP_DONE = 900     # seconds finished jobs stay in /api/state
+FULL_DONE = 40      # finished jobs of the build sent in full; the rest only as timeline spans
+KEEP_BUILDS = 30    # finished builds kept for the recent-builds strip
 
 lock = threading.Lock()
 state = {"ok": False, "error": "starting", "at": 0, "coordinator": COORD, "known_workers": KNOWN_WORKERS}
@@ -168,6 +170,8 @@ def on_overview(ov, status, now):
                 build["hits"], build["misses"], "%d%%" % (100 * build["hits"] / n) if n else "-"))
             if build["command"]:
                 hist["totals"][build["command"]] = build["done"] + build["hits"]
+            hist["builds"] = (hist.get("builds", []) + [{k: build.get(k) for k in (
+                "id", "start", "end", "command", "done", "hits", "misses", "failed", "lost")}])[-KEEP_BUILDS:]
             learned = True
     if learned:
         save_hist()
@@ -315,6 +319,7 @@ def poll():
                     on_events(r.get("events", []), quiet=since is None)
                     since = int(r.get("latest_event_id") or 0) or since
                     tail_log(); last["events"] = now
+                    state["logs"] = log_tails()
                 on_overview(ov, state.get("status") or {}, now)
                 cl = upd.get("clients", state.get("clients") or [])
                 mine = [c for c in sorted(cl, key=lambda c: -c["start"]) if build and c["start"] <= build["start"] + 10]
@@ -352,7 +357,14 @@ def poll():
                         j["end"], j["state"], j["why"] = now, "lost", "the coordinator went away"
         with lock:
             state.update(upd)
-            state["jobs"] = sorted(jobs.values(), key=lambda j: j["start"])
+            # running, failed and requeued jobs in full, plus the newest finished ones; the rest of the build only as
+            # timeline spans [crate, worker, start, end, state, slots], so a long build doesn't grow every poll by much
+            done = sorted((j for j in jobs.values() if j["state"] == "done"), key=lambda j: -j["end"])
+            full = [j for j in jobs.values() if j["state"] != "done"] + done[:FULL_DONE]
+            state["jobs"] = sorted(full, key=lambda j: j["start"])
+            state["spans"] = [[j["crate"], j["worker"], j["start"], j["end"], j["state"], j["slots"]]
+                              for j in done[FULL_DONE:] if build and j["build"] == build["id"]]
+            state["recent_builds"] = hist.get("builds", [])
             state["events"] = events[-60:]
             state["build"] = build
             body = json.dumps(state).encode()
@@ -371,6 +383,17 @@ def tail_lines(path, n):
             return f.read().decode(errors="replace").splitlines()[-n:]
     except OSError:
         return []
+
+
+def log_tails():
+    """The VIZ_SUMMARY_LOGS files for the page: line count in the last hour and the newest 30 lines of each."""
+    out = {}
+    hour = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(time.time() - 3600))
+    for name, path in SUMMARY_LOGS.items():
+        lines = tail_lines(path, 200)
+        # lines start with an ISO time in UTC (memguard, shardc-cargo); others count as old
+        out[name] = {"last_hour": sum(l[:19] >= hour for l in lines if l[:4].isdigit()), "lines": lines[-30:]}
+    return out
 
 
 def summary():

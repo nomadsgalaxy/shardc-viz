@@ -9,7 +9,10 @@
 <body>
 <header><div class="brand"><span class="brand-mark">s</span><div><h1>shardc <span>Build cluster</span></h1><p>Distributed Rust compilation</p></div></div><span id="conn" role="status">Connecting…</span></header>
 <main>
-  <section id="build" class="panel clickable" data-kind="client" data-id="client" role="button" tabindex="0" aria-label="Build details"></section>
+  <div class="build-row">
+    <section id="build" class="panel clickable" data-kind="client" data-id="client" role="button" tabindex="0" aria-label="Build details"></section>
+    <section id="history" class="panel" aria-label="Recent builds"><h2>Recent builds</h2><div id="history-bars"></div></section>
+  </div>
   <section id="stats" aria-label="Cluster totals"></section>
   <div class="workspace">
   <section id="map-wrap" class="panel" aria-label="Worker fleet">
@@ -17,6 +20,7 @@
     <canvas id="map" aria-hidden="true"></canvas>
     <div id="nodes" aria-label="Worker machines"></div>
     <div id="routes" aria-label="Cargo client and coordinator"></div>
+    <div id="offline" aria-label="Offline workers"></div>
     <div class="legend map-legend"><span><i class="free-key"></i>Available</span><span><i style="background:var(--running)"></i>Compiling</span><span><i style="background:var(--over)"></i>Past expected</span><span><i style="background:var(--hit)"></i>Cached result</span><span><i class="offline-key"></i>Offline</span></div>
   </section>
   <section id="job-list" class="panel jobs-panel">
@@ -25,14 +29,17 @@
     <p class="jobs-note">Elapsed / expected time, not compiler progress. Cache hits are counted in the build above.</p><div id="jobs"></div>
   </section>
   </div>
-  <section class="panel" id="build-timeline">
-    <h2>Timeline of this build</h2>
+  <details class="panel fold" id="build-timeline" open>
+    <summary><h2>Timeline of this build</h2><span id="timeline-sum" class="dim small"></span></summary>
     <div id="timeline-wrap"><canvas id="timeline" aria-label="Timeline: one lane per job, grouped by worker"></canvas></div>
     <div class="legend"><span><i style="background:var(--running)"></i>running</span><span><i style="background:var(--over)"></i>past its expected time</span>
       <span><i style="background:var(--done)"></i>done</span><span><i style="background:var(--failed)"></i>failed</span>
       <span><i style="background:var(--lost)"></i>lost, requeued</span><span>│ tick = expected finish</span></div>
-  </section>
-  <section class="panel"><h2>Events</h2><div id="events"></div></section>
+  </details>
+  <details class="panel fold" id="activity" open>
+    <summary><h2>Events and host logs</h2><span id="events-sum" class="dim small"></span></summary>
+    <p class="dim small">Repeats are grouped. Choose a row for every occurrence.</p><div id="events"></div>
+  </details>
 </main>
 <div id="scrim" hidden></div><aside inert id="details" role="dialog" aria-label="Details" aria-modal="true" aria-hidden="true"><button class="close" aria-label="Close">×</button><div id="details-body"></div></aside>
 <div id="tip"></div>
