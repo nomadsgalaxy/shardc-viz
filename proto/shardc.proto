@@ -1,0 +1,1402 @@
+syntax = "proto3";
+package shardc.v1;
+
+// --- Shared Types ---
+
+message GlibcVersion {
+  uint32 major = 1;
+  uint32 minor = 2;
+}
+
+message ToolchainInfo {
+  string rustc_release = 1;
+  string commit_hash = 2;
+  string commit_date = 3;
+  string host_triple = 4;
+  string llvm_version = 5;
+  repeated string target_triples = 6;
+  bool cgu_sharding_supported = 7;
+  bool supports_sysroot_lld_linking = 8;
+  bool bitcode_sharding_supported = 9;
+  repeated string llvm_targets = 10;
+  bool parallel_frontend_supported = 11;
+  bool cranelift_supported = 12;
+  bool supports_darwin_lld_linking = 13;
+  bool clippy_supported = 14;
+  bool rustdoc_supported = 15;
+}
+
+enum InputKind {
+  INPUT_KIND_REGULAR = 0;
+  INPUT_KIND_SYMLINK = 1;
+  INPUT_KIND_TREE_BUNDLE = 2;
+}
+
+message InputFile {
+  string canonical_path = 1; // Relative to sandbox root, e.g. "src/lib.rs", "deps/0/libfoo.rlib"
+  InputKind kind = 2;
+  bool is_executable = 3;
+  string digest = 4;         // 64-char lowercase BLAKE3 hex (empty for SYMLINK)
+  string symlink_target = 5; // Relative target (empty for REGULAR)
+}
+
+message OutputFile {
+  string rel_path = 1;       // Relative to emit/ dir, e.g. "libfoo.rlib"
+  string digest = 2;         // 64-char lowercase BLAKE3 hex
+  uint64 size_bytes = 3;
+  bool is_executable = 4;
+}
+
+message EnvVar {
+  string key = 1;
+  string value = 2;
+}
+
+enum LinkMode {
+  LINK_MODE_NONE = 0;
+  LINK_MODE_WORKER_NATIVE_LIBC = 1;
+  LINK_MODE_CLIENT_VIRTUAL_SYSROOT = 2;
+  LINK_MODE_SELF_CONTAINED = 3;
+}
+
+enum DriverKind {
+  DRIVER_KIND_RUSTC = 0;
+  DRIVER_KIND_CLIPPY = 1;
+  DRIVER_KIND_RUSTDOC_TEST = 2;
+}
+
+enum RustdocMergeMode {
+  RUSTDOC_MERGE_DEFAULT = 0;
+  RUSTDOC_MERGE_FORCE_MERGED = 1;
+}
+
+message ActionResult {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  repeated OutputFile outputs = 4;
+  optional GlibcVersion linked_glibc = 5;
+  uint64 orig_compile_ms = 6;
+  double orig_worker_speed_score = 7;
+  bool embeds_canonical_src_path = 8;
+  bool embeds_canonical_out_path = 9;
+}
+
+message InlineBlob {
+  string digest = 1;  // 64-char lowercase BLAKE3 hex of uncompressed bytes
+  bytes data = 2;     // raw bytes (is_zstd == false) or zstd-compressed bytes (is_zstd == true)
+  bool is_zstd = 3;   // true when `data` is zstd-compressed
+  uint64 raw_len = 4; // uncompressed byte length when `is_zstd == true`
+}
+
+// --- CAS Service ---
+
+message CratesIoHint {
+  string bundle_digest = 1;  // 64-char lowercase BLAKE3 hex of canonical TreeBundle
+  string crate_name = 2;     // Cargo package name (CARGO_PKG_NAME, hyphenated)
+  string crate_version = 3;  // Cargo package version (CARGO_PKG_VERSION)
+  string package_sha256 = 4; // 64-char lowercase hex SHA-256 of .crate tarball
+}
+
+message FindMissingBlobsRequest {
+  repeated string digests = 1;
+  repeated CratesIoHint crates_io_hints = 2;
+  // Optional client CAS session lease ID; pins present digests while active (Milestone 6b-2).
+  string session_id = 3;
+}
+
+message FindMissingBlobsResponse {
+  repeated string missing_digests = 1;
+}
+
+message BlobChunk {
+  string digest = 1;       // Set on first chunk (64-char hex); may be empty on subsequent chunks
+  uint64 total_size = 2;   // Uncompressed byte length (set on first chunk)
+  uint64 offset = 3;       // Uncompressed byte offset
+  bytes zstd_data = 4;     // Independently zstd-compressed chunk (empty for 0-byte blob)
+  uint32 raw_len = 5;      // Uncompressed length of this chunk (0 for 0-byte blob)
+  // Optional client CAS session lease ID; set on first chunk of a blob upload (Milestone 6b-2).
+  string session_id = 6;
+}
+
+message UploadBlobResponse {
+  string digest = 1;
+  uint64 committed_bytes = 2;
+}
+
+enum UploadBlobLiveStage {
+  UPLOAD_BLOB_LIVE_STAGE_UNSPECIFIED = 0;
+  UPLOAD_BLOB_LIVE_STAGE_REGISTERED = 1;
+  UPLOAD_BLOB_LIVE_STAGE_COMMITTED = 2;
+}
+
+message UploadBlobLiveAck {
+  UploadBlobLiveStage stage = 1;
+  string digest = 2;
+  uint64 committed_bytes = 3; // populated on COMMITTED
+}
+
+message DownloadBlobRequest {
+  string digest = 1;
+  // Optional preferred zstd compression level for WAN downloads.
+  // 0 = server default (adaptive_zstd_level); 1..=9 = requested level.
+  uint32 preferred_zstd_level = 2;
+}
+
+message BatchUploadBlobsResponse {
+  repeated UploadBlobResponse uploaded = 1;
+}
+
+message BatchDownloadBlobsRequest {
+  repeated string digests = 1;
+  // Optional preferred zstd compression level for WAN downloads.
+  // 0 = server default (adaptive_zstd_level); 1..=9 = requested level.
+  uint32 preferred_zstd_level = 2;
+}
+
+message BatchDownloadBlobEvent {
+  oneof event {
+    BlobChunk chunk = 1;
+    string not_found_digest = 2;
+  }
+}
+
+message RenewSessionLeaseRequest {
+  string session_id = 1;
+}
+
+message RenewSessionLeaseResponse {
+  uint64 ttl_secs = 1;
+  bool lease_created = 2;
+}
+
+message ReleaseSessionLeaseRequest {
+  string session_id = 1;
+}
+
+message ReleaseSessionLeaseResponse {}
+
+message PresignedBlobUrl {
+  string digest = 1;
+  string url = 2;
+  uint64 raw_size_bytes = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message GetPresignedDownloadUrlsRequest {
+  repeated string digests = 1;
+}
+
+message GetPresignedDownloadUrlsResponse {
+  repeated PresignedBlobUrl urls = 1;
+}
+
+message PresignedUploadItem {
+  string digest = 1;
+  uint64 raw_size_bytes = 2;
+}
+
+message RequestPresignedUploadUrlsRequest {
+  repeated PresignedUploadItem items = 1;
+}
+
+message RequestPresignedUploadUrlsResponse {
+  repeated PresignedBlobUrl upload_urls = 1;
+  repeated string already_present_digests = 2;
+  uint64 tier_threshold_bytes = 3;
+}
+
+message ConfirmPresignedUploadsRequest {
+  repeated PresignedUploadItem items = 1;
+}
+
+message ConfirmPresignedUploadsResponse {
+  repeated string confirmed_digests = 1;
+  repeated string missing_digests = 2;
+}
+
+service CasService {
+  rpc FindMissingBlobs(FindMissingBlobsRequest) returns (FindMissingBlobsResponse);
+  rpc UploadBlob(stream BlobChunk) returns (UploadBlobResponse);
+  rpc UploadBlobLive(stream BlobChunk) returns (stream UploadBlobLiveAck);
+  rpc DownloadBlob(DownloadBlobRequest) returns (stream BlobChunk);
+  rpc BatchUploadBlobs(stream BlobChunk) returns (BatchUploadBlobsResponse);
+  rpc BatchDownloadBlobs(BatchDownloadBlobsRequest) returns (stream BatchDownloadBlobEvent);
+  rpc RenewSessionLease(RenewSessionLeaseRequest) returns (RenewSessionLeaseResponse);
+  rpc ReleaseSessionLease(ReleaseSessionLeaseRequest) returns (ReleaseSessionLeaseResponse);
+  rpc GetPresignedDownloadUrls(GetPresignedDownloadUrlsRequest) returns (GetPresignedDownloadUrlsResponse);
+  rpc RequestPresignedUploadUrls(RequestPresignedUploadUrlsRequest) returns (RequestPresignedUploadUrlsResponse);
+  rpc ConfirmPresignedUploads(ConfirmPresignedUploadsRequest) returns (ConfirmPresignedUploadsResponse);
+}
+
+// --- Execution Service (Client -> Coordinator) ---
+
+message GetClusterStatusRequest {
+  optional string host_triple = 1;
+}
+
+message ClangToolchainInfo {
+  string clang_version = 1;            // e.g. "19.1.7"
+  string version_banner = 2;           // normalized first line of `clang --version`
+  repeated string supported_targets = 3; // e.g. ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+  repeated string supported_languages = 4; // ["c", "c++", "objective-c", "objective-c++"]
+}
+
+message WorkerSummary {
+  string worker_id = 1;
+  uint32 cpu_cores = 2;
+  uint32 max_concurrent_jobs = 3;
+  uint32 active_jobs = 4;
+  repeated ToolchainInfo toolchains = 5;
+  optional GlibcVersion glibc_version = 6;
+  double speed_score = 7;
+  bool auto_install_toolchains = 8;
+  uint64 last_heartbeat_ms_ago = 9;
+  double rtt_ms = 10;
+  bool supports_tree_bundles = 11;
+  bool supports_native_linking = 12;
+  bool supports_manifest_dir_mount = 13;
+  bool supports_workspace_layout = 14;
+  optional ClangToolchainInfo clang = 15;
+  bool supports_darwin_dsymutil = 16;
+  bool supports_darwin_llvm_ar = 17;
+  string sandbox_mode = 18;
+  bool supports_out_dir_mount = 19;
+  bool supports_ws_manifest = 20;
+  bool supports_real_ws_manifest = 21;
+  bool supports_self_contained_linking = 22;
+}
+
+message ClusterStatus {
+  repeated WorkerSummary workers = 1;
+  uint32 cluster_cores = 2;
+  uint32 total_active_jobs = 3;
+  uint64 cas_blob_count = 4;
+  uint64 cas_total_bytes = 5;
+  uint64 action_cache_entries = 6;
+  uint64 action_cache_hits = 7;
+  uint64 action_cache_misses = 8;
+  bool supports_crates_io_fetch = 9;
+  uint32 advertised_burst_cores = 10;
+  bool supports_auto_install = 11;
+  // Cluster-level worker isolation summary ("kvm-microvm", "linux-ns", "mixed", "none",
+  // or policy floor "kvm-microvm" / "sandboxed" when scaled to zero; "" if unknown/older).
+  string isolation_mode = 12;
+  // Configured coordinator local disk CAS cap in bytes (Legacy/Admin only; omitted for
+  // Tenant callers, S3-only zero-local-cap mode, or older coordinators).
+  optional uint64 cas_max_bytes = 13;
+  // Latest recommended shardc CLI version advertised by coordinator.
+  optional string latest_client_version = 14;
+  // Coordinator-accepted client inline input caps (0/omitted on legacy coordinators -> 64 KiB / 512 KiB).
+  uint64 max_inline_input_file_bytes = 15;
+  uint64 max_inline_input_total_bytes = 16;
+}
+
+message GetActionResultRequest {
+  string action_key = 1;
+  optional string secondary_action_key = 2;
+  bool omit_output_blobs = 3;
+  // Optional client CAS session lease ID; pins returned output digests while active (Milestone 6b-2).
+  string session_id = 4;
+  optional GlibcVersion max_worker_glibc = 5;
+  optional string bitcode_action_key = 6;
+  bool is_linked_binary = 7;
+}
+
+message GetActionResultResponse {
+  bool hit = 1;
+  optional ActionResult result = 2;
+  repeated InlineBlob inline_blobs = 3;
+  optional string matched_action_key = 4;
+}
+
+message PrepareActionRequest {
+  // When true (or action_key is empty), skip Action Cache lookup and run only
+  // FindMissingBlobs + crates.io prefetch + input session pinning.
+  bool skip_action_cache = 1;
+  string action_key = 2;
+  optional string secondary_action_key = 3;
+  bool omit_output_blobs = 4;
+  string session_id = 5;
+  optional GlibcVersion max_worker_glibc = 6;
+  optional string bitcode_action_key = 7;
+  bool is_linked_binary = 8;
+  repeated string digests = 9;
+  repeated CratesIoHint crates_io_hints = 10;
+}
+
+message PrepareActionResponse {
+  bool hit = 1;
+  optional ActionResult result = 2;
+  repeated InlineBlob inline_blobs = 3;
+  repeated string missing_digests = 4;
+  uint64 ac_lookup_ms = 5;
+  uint64 find_missing_ms = 6;
+  optional string matched_action_key = 7;
+}
+
+message VerifyAndPinOutputsRequest {
+  string session_id = 1;
+  string known_cache_epoch = 2;
+  repeated string digests = 3;
+}
+
+message VerifyAndPinOutputsResponse {
+  string cache_epoch = 1;
+  bool epoch_mismatch = 2;
+  uint64 ttl_secs = 3;
+  bool lease_created = 4;
+  uint64 max_cached_binary_bytes = 5;
+  repeated string missing_digests = 6;
+  repeated string unpinned_digests = 7;
+  uint32 pinned_count = 8;
+}
+
+message ExecuteRequest {
+  uint32 protocol_version = 1;
+  string rustc_release = 2;
+  string rustc_commit_hash = 3;
+  string host_triple = 4;
+  string target_triple = 5;
+  string llvm_version = 6;
+  repeated string normalized_args = 7;
+  repeated EnvVar normalized_env = 8;
+  repeated InputFile input_manifest = 9;
+  bool no_cache = 10;
+  optional GlibcVersion client_glibc = 11;
+  uint32 local_idle_slots = 12;
+  optional string rustup_toolchain_hint = 13;
+  string rustc_commit_date = 14;
+  double local_speed_score = 15;
+  repeated InlineBlob inline_inputs = 16; // non-keyed; verified against BLAKE3
+  uint64 estimated_duration_ms = 17;      // non-keyed; 0 = unknown
+  bool allow_cgu_sharding = 18;
+  repeated CratesIoHint crates_io_hints = 19; // non-keyed; never hashed into ActionKey
+  bool omit_output_blobs = 20; // non-keyed; never hashed into ActionKey
+  // Optional client CAS session lease ID; pins referenced/emitted digests while active (non-keyed).
+  string session_id = 21;
+  // When true (with local_idle_slots == 0), Coordinator waits up to thin_target_queue_wait_ms instead of queue_wait_ms (non-keyed).
+  bool prefer_remote_queue = 22;
+  LinkMode link_mode = 23;
+  optional GlibcVersion min_worker_glibc = 24;
+  optional GlibcVersion max_worker_glibc = 25;
+  // Non-keyed cold-start sharding & parallel-frontend hints (ignored by Action Cache key).
+  uint64 source_bytes = 26;
+  bool is_workspace_crate = 27;
+  uint32 parallel_frontend_threads = 28;
+  DriverKind driver_kind = 29;
+  RustdocMergeMode rustdoc_merge_mode = 30;
+  // Optional real host workspace root directory when combining real_manifest_dir_mount
+  // with ws_manifest/Cargo.toml. Must be a strict validated ancestor of CARGO_MANIFEST_DIR.
+  string real_ws_manifest_root = 31;
+}
+
+message MissingBlobsEvent {
+  repeated string digests = 1;
+}
+
+message PipelinedMetadataEvent {
+  OutputFile metadata = 1;
+  bytes json_artifact_line = 2;
+}
+
+message LinkFallbackEvent {
+  string reason = 1;
+  repeated string missing_native_libs = 2;
+}
+
+message DirectBlobHint {
+  string digest = 1;
+  string url = 2;
+  string token = 3;
+  uint64 expires_at_unix_secs = 4;
+}
+
+message ExecuteEvent {
+  oneof event {
+    string accepted_job_id = 1;
+    ActionResult completed = 2;
+    MissingBlobsEvent missing_blobs = 3;
+    string try_local_reason = 4;
+    string unavailable_reason = 5;
+    PipelinedMetadataEvent pipelined_metadata = 6;
+    LinkFallbackEvent link_fallback = 12;
+    InstallingToolchainEvent installing_toolchain = 15;
+  }
+  repeated InlineBlob inline_blobs = 7;
+  bool slow_spillover = 8;
+  uint64 remote_duration_ms = 9; // worker compile duration on non-cached Completed (0 on cache hit)
+  bool is_sharded = 10;
+  bool was_sharded = 11;
+  double executed_speed_score = 13; // executing worker speed_score on non-cached Completed (0.0 if unknown/cache hit)
+  repeated DirectBlobHint direct_blob_hints = 14;
+  optional string matched_action_key = 16;
+}
+
+message InstallingToolchainEvent {
+  string rustc_release = 1;
+  string target_triple = 2;
+}
+
+message RemapOverride {
+  string from_canonical = 1;
+  string to = 2;
+}
+
+message ExecuteShardsRequest {
+  ExecuteRequest base_request = 1;
+  optional string exclude_worker_id = 2;
+  uint32 max_remote_shards = 3;
+  optional uint32 explicit_codegen_units = 4;
+  bool inject_lto_off = 5;
+  repeated RemapOverride remap_overrides = 6;
+}
+
+message ShardsAccepted {
+  uint32 shard_total = 1;
+}
+
+message ShardObjectsEvent {
+  uint32 shard_index = 1;
+  repeated string all_cgu_names = 2;
+  repeated ShardCguArtifact artifacts = 3;
+  repeated InlineBlob inline_outputs = 4;
+  repeated string env_dep_lines = 5;
+}
+
+message ExecuteShardsEvent {
+  oneof event {
+    MissingBlobsEvent missing_blobs = 1;
+    ShardsAccepted shards_accepted = 2;
+    ShardObjectsEvent shard_objects = 3;
+    ShardCompileError shard_compile_error = 4;
+    string unavailable_reason = 5;
+  }
+}
+
+message CObjectResult {
+  int32 exit_code = 1;
+  bytes stdout = 2;
+  bytes stderr = 3;
+  OutputFile object_file = 4;
+}
+
+message GetCObjectResultRequest {
+  string cache_key = 1;
+  string session_id = 2;
+}
+
+message GetCObjectResultResponse {
+  bool hit = 1;
+  optional CObjectResult result = 2;
+  optional InlineBlob inline_object = 3;
+}
+
+message PutCObjectResultRequest {
+  string cache_key = 1;
+  CObjectResult result = 2;
+  optional InlineBlob inline_object = 3;
+  string session_id = 4;
+}
+
+message PutCObjectResultResponse {
+  bool stored = 1;
+}
+
+message ExecuteCRequest {
+  uint32 protocol_version = 1;
+  string target_triple = 2;
+  string deployment_target = 3;        // e.g. "14.0" for macOS; empty for Linux
+  string language = 4;                 // "c" | "c++" | "objective-c" | "objective-c++"
+  repeated string compile_flags = 5;   // allowlisted post-preprocess codegen/dialect flags
+  string preprocessed_digest = 6;      // BLAKE3 hex of normalized preprocessed source
+  uint64 preprocessed_size_bytes = 7;
+  optional InlineBlob inline_preprocessed = 8; // present when <= MAX_INLINE_INPUT_FILE_BYTES
+  string output_rel_path = 9;          // safe basename, e.g. "sqlite3.o"
+  bool no_cache = 10;
+  string session_id = 11;
+  uint32 local_idle_slots = 12;
+  bool prefer_remote_queue = 13;
+}
+
+message ExecuteCResponse {
+  bool cache_hit = 1;
+  optional CObjectResult result = 2;
+  optional InlineBlob inline_object = 3;
+  string fallback_reason = 4;          // non-empty if coordinator/worker declined -> local fallback
+  string worker_clang_version = 5;
+  uint64 duration_ms = 6;
+}
+
+service ExecutionService {
+  rpc GetClusterStatus(GetClusterStatusRequest) returns (ClusterStatus);
+  rpc GetActionResult(GetActionResultRequest) returns (GetActionResultResponse);
+  rpc PrepareAction(PrepareActionRequest) returns (PrepareActionResponse);
+  rpc VerifyAndPinOutputs(VerifyAndPinOutputsRequest) returns (VerifyAndPinOutputsResponse);
+  rpc Execute(ExecuteRequest) returns (stream ExecuteEvent);
+  rpc ExecuteShards(ExecuteShardsRequest) returns (stream ExecuteShardsEvent);
+  rpc GetCObjectResult(GetCObjectResultRequest) returns (GetCObjectResultResponse);
+  rpc PutCObjectResult(PutCObjectResultRequest) returns (PutCObjectResultResponse);
+  rpc ExecuteC(ExecuteCRequest) returns (ExecuteCResponse);
+}
+
+// --- Worker Service (Worker -> Coordinator outbound bidi stream) ---
+
+message WorkerRegister {
+  string worker_id = 1;
+  uint32 cpu_cores = 2;
+  uint32 max_concurrent_jobs = 3;
+  repeated ToolchainInfo toolchains = 4;
+  optional GlibcVersion glibc_version = 5;
+  bool auto_install_toolchains = 6;
+  double speed_score = 7;
+  double rtt_ms = 8;
+  bool supports_tree_bundles = 9;
+  bool supports_native_linking = 10;
+  string cas_advertise_url = 11;
+  bool supports_conditional_overlapped_upload = 12;
+  // Optional worker pool affinity (empty treated as "default").
+  string tenant_pool = 13;
+  // Worker execution sandbox mode: "" / "none", "linux-ns", or "kvm-microvm".
+  string sandbox_mode = 14;
+  bool supports_manifest_dir_mount = 15;
+  bool supports_workspace_layout = 16;
+  optional ClangToolchainInfo clang = 17;
+  bool supports_darwin_dsymutil = 18;
+  bool supports_darwin_llvm_ar = 19;
+  bool supports_out_dir_mount = 20;
+  bool supports_ws_manifest = 21;
+  // Effective maximum per-job memory limit (bytes) this worker can allocate
+  // to a single Rust compilation job. 0 means unknown/legacy or uncapped.
+  uint64 max_job_memory_bytes = 22;
+  bool supports_real_ws_manifest = 23;
+  bool supports_self_contained_linking = 24;
+}
+
+message WorkerHeartbeat {
+  uint32 active_jobs = 1;
+  double speed_score = 2;
+  double rtt_ms = 3;
+  uint64 ping_seq = 4;
+  // Bounded list of tenant namespaces currently warm in this worker's microVM pool.
+  repeated string warm_tenants = 5;
+}
+
+message JobCompleted {
+  string job_id = 1;
+  ActionResult result = 2;
+  uint64 duration_ms = 3;
+  repeated InlineBlob inline_outputs = 4;
+}
+
+message JobExecutionError {
+  string job_id = 1;
+  string reason = 2;
+}
+
+message UpdateToolchains {
+  repeated ToolchainInfo toolchains = 1;
+}
+
+message InstallToolchain {
+  string rustc_release = 1;
+  string commit_hash = 2;
+  string commit_date = 3;
+  string host_triple = 4;
+  string target_triple = 5;
+  optional string rustup_toolchain_hint = 6;
+  bool requires_host_abi = 7;
+  bool require_cranelift = 8;
+  bool require_clippy = 9;
+}
+
+message JobPipelinedMetadata {
+  string job_id = 1;
+  OutputFile metadata = 2;
+  bytes json_artifact_line = 3;
+  optional InlineBlob inline_blob = 4;
+}
+
+enum ShardRole {
+  SHARD_ROLE_UNSPECIFIED = 0;
+  SHARD_ROLE_SHARD = 1;
+  SHARD_ROLE_ASSEMBLE = 2;
+}
+
+message ShardSpec {
+  uint32 shard_index = 1;
+  uint32 shard_total = 2;
+  ShardRole role = 3;
+  bool inject_lto_off = 4;
+  string parent_job_id = 5;
+  repeated RemapOverride remap_overrides = 6;
+  bool collect_env_deps = 7;
+}
+
+message ShardCguArtifact {
+  string cgu_name = 1;
+  OutputFile object = 2;
+  optional OutputFile global_asm_object = 3;
+  optional OutputFile dwarf_object = 4;
+}
+
+message ShardCompleted {
+  string job_id = 1;
+  uint32 shard_index = 2;
+  repeated string all_cgu_names = 3;
+  repeated ShardCguArtifact artifacts = 4;
+  repeated InlineBlob inline_outputs = 5;
+  uint64 duration_ms = 6;
+  repeated string env_dep_lines = 7;
+}
+
+message ShardCompileError {
+  string job_id = 1;
+  uint32 shard_index = 2;
+  int32 exit_code = 3;
+  bytes stdout = 4;
+  bytes stderr = 5;
+}
+
+message DeliverShardObjects {
+  string parent_job_id = 1;
+  uint32 shard_index = 2;
+  repeated string all_cgu_names = 3;
+  repeated ShardCguArtifact artifacts = 4;
+  repeated InlineBlob inline_outputs = 5;
+  bool abort = 6;
+  string abort_reason = 7;
+}
+
+message JobLinkFallback {
+  string job_id = 1;
+  string reason = 2;
+  repeated string missing_native_libs = 3;
+}
+
+message BitcodeCodeGenSpecProto {
+  string opt_level = 1;
+  string target_cpu = 2;
+  string target_features = 3;
+  uint32 reloc_model = 4;
+  uint32 code_model = 5;
+  bool embed_bitcode = 6;
+}
+
+message BitcodeShardSpec {
+  string parent_job_id = 1; // always equals AssignJob.job_id
+  BitcodeCodeGenSpecProto codegen_spec = 2;
+  uint32 explicit_codegen_units = 3; // 0 means unset (Shard 0 injects -C codegen-units=16)
+}
+
+message BitcodeCguEmit {
+  string parent_job_id = 1;
+  string cgu_id = 2;             // .rcgu.bc filename stem (reconciled to verbatim .rlib member name on Shard 0)
+  string bc_digest = 3;          // BLAKE3 of raw .bc
+  uint64 bc_raw_size = 4;
+  bytes bc_zstd_inline = 5;      // non-empty iff inline; empty means stored in CAS
+}
+
+message BitcodeCguTask {
+  string task_id = 1;
+  string parent_job_id = 2;
+  string cgu_id = 3;
+  string rustc_commit_hash = 4;
+  string llvm_version = 5;
+  string target_triple = 6;
+  BitcodeCodeGenSpecProto codegen_spec = 7;
+  string bc_digest = 8;
+  uint64 bc_raw_size = 9;
+  bytes bc_zstd_inline = 10;
+  // Authoritative principal namespace ("legacy", "public", or customer tenant_id).
+  string tenant_id = 11;
+}
+
+message BitcodeCguDone {
+  string task_id = 1;
+  string parent_job_id = 2;
+  string cgu_id = 3;
+  bool ok = 4;
+  string error = 5;
+  string obj_digest = 6;         // BLAKE3 of raw .o
+  uint64 obj_raw_size = 7;
+  bytes obj_zstd_inline = 8;     // non-empty iff inline; empty means stored in CAS
+  uint64 duration_ms = 9;
+}
+
+message BitcodeCguResult {
+  string parent_job_id = 1;
+  string cgu_id = 2;
+  bool compile_locally = 3;      // true if no remote worker succeeded; Shard 0 runs compile_bc_to_obj locally
+  string obj_digest = 4;
+  uint64 obj_raw_size = 5;
+  bytes obj_zstd_inline = 6;
+}
+
+message AssignCJob {
+  string job_id = 1;
+  ExecuteCRequest request = 2;
+  // Authoritative principal namespace ("legacy", "public", or customer tenant_id).
+  string tenant_id = 3;
+}
+
+message CJobCompleted {
+  string job_id = 1;
+  CObjectResult result = 2;
+  uint64 duration_ms = 3;
+  optional InlineBlob inline_object = 4;
+  bool embeds_canonical_path = 5;
+}
+
+message WorkerDraining {}
+
+message DrainWorkerSignal {}
+
+message WorkerToCoordinator {
+  oneof msg {
+    WorkerRegister register = 1;
+    WorkerHeartbeat heartbeat = 2;
+    JobCompleted job_completed = 3;
+    JobExecutionError job_error = 4;
+    UpdateToolchains update_toolchains = 5;
+    JobPipelinedMetadata job_pipelined_metadata = 6;
+    ShardCompleted shard_completed = 7;
+    ShardCompileError shard_compile_error = 8;
+    JobLinkFallback job_link_fallback = 9;
+    BitcodeCguEmit bitcode_cgu_emit = 10;
+    BitcodeCguDone bitcode_cgu_done = 11;
+    JobSlotsReleased job_slots_released = 12;
+    JobSlotsRequest job_slots_request = 13;
+    CJobCompleted c_job_completed = 14;
+    WorkerDraining draining = 15;
+    InstallToolchainFailed install_toolchain_failed = 16;
+  }
+}
+
+message InstallToolchainFailed {
+  string commit_hash = 1;
+  string target_triple = 2;
+  bool require_cranelift = 3;
+  bool require_clippy = 4;
+  string reason = 5;
+}
+
+message JobSlotsReleased {
+  string job_id = 1;
+  // Number of CPU slots permanently reclaimed from this running job (>= 1).
+  uint32 released_slots = 2;
+}
+
+message JobSlotsRequest {
+  string job_id = 1;
+  // Desired additional CPU slots (e.g. for parallel rust-lld linking).
+  // Non-blocking: Coordinator grants 0..=desired_extra_slots immediately.
+  uint32 desired_extra_slots = 2;
+}
+
+message JobSlotsGrant {
+  string job_id = 1;
+  // Granted additional CPU slots (0 if worker/tenant is at cap or wait queue is non-empty).
+  uint32 granted_extra_slots = 2;
+}
+
+message WorkerRegistered {
+  string worker_id = 1;
+  uint64 heartbeat_interval_ms = 2;
+  bytes direct_fetch_hmac_secret = 3;
+}
+
+message AssignJob {
+  string job_id = 1;
+  ExecuteRequest request = 2;
+  bool disable_pipelining = 3;
+  optional ShardSpec shard_spec = 4;
+  optional BitcodeShardSpec bitcode_shard_spec = 5;
+  optional uint64 max_cached_binary_bytes = 6;
+  // 0 = disabled; 2..=8 = inject `-Z threads=N` on nightly worker without mutating normalized_args.
+  uint32 parallel_frontend_threads = 7;
+  // 0 = legacy default of 1 CPU slot.
+  uint32 cpu_slots = 8;
+  // Authoritative principal namespace ("legacy", "public", or customer tenant_id).
+  string tenant_id = 9;
+  // Optional per-job memory floor (bytes) requested by the coordinator (e.g.
+  // on OOM retry). Clamped by the worker's max_job_memory_bytes and parent
+  // jobs/memory.max ceiling. 0 uses the normal slot-based formula.
+  uint64 min_memory_bytes = 10;
+}
+
+message CancelJob {
+  string job_id = 1;
+  string reason = 2;
+}
+
+message HeartbeatAck {
+  uint64 ping_seq = 1;
+  // True when at least one dispatchable waiter for a non-warm tenant matches this worker.
+  bool other_tenants_queued = 2;
+}
+
+message CoordinatorToWorker {
+  oneof msg {
+    WorkerRegistered registered = 1;
+    AssignJob assign_job = 2;
+    CancelJob cancel_job = 3;
+    InstallToolchain install_toolchain = 4;
+    HeartbeatAck heartbeat_ack = 5;
+    DeliverShardObjects deliver_shard_objects = 6;
+    BitcodeCguTask bitcode_cgu_task = 7;
+    BitcodeCguResult bitcode_cgu_result = 8;
+    JobSlotsGrant job_slots_grant = 9;
+    AssignCJob assign_c_job = 10;
+    DrainWorkerSignal drain = 11;
+  }
+}
+
+service WorkerService {
+  rpc WorkerSession(stream WorkerToCoordinator) returns (stream CoordinatorToWorker);
+}
+
+// --- Identity & Admin Services (M9a-1) ---
+
+enum TokenRole {
+  TOKEN_ROLE_UNSPECIFIED = 0;
+  TOKEN_ROLE_LEGACY = 1;
+  TOKEN_ROLE_TENANT = 2;
+  TOKEN_ROLE_PREWARMER = 3;
+  TOKEN_ROLE_WORKER = 4;
+  TOKEN_ROLE_ADMIN = 5;
+}
+
+message TenantQuotasProto {
+  uint32 fair_share_weight = 1;
+  uint32 max_concurrent_jobs = 2;
+  uint64 max_private_cas_bytes = 3;
+  uint64 max_session_pin_bytes = 4;
+  optional uint64 max_active_compile_ms = 5;
+  optional uint64 trial_expires_at_unix_secs = 6;
+}
+
+message WhoAmIRequest {}
+
+message WhoAmIResponse {
+  TokenRole role = 1;
+  string token_id = 2;
+  string tenant_id = 3;
+  repeated string allowed_pools = 4;
+  optional TenantQuotasProto quotas = 5;
+  bool multi_tenant = 6;
+  uint32 action_key_version = 7;
+  bool supports_crates_io_fetch = 8;
+  bool suspended = 9;
+  uint64 trial_active_compile_ms = 10;
+  uint64 trial_max_active_compile_ms = 11;
+  uint64 trial_expires_at_unix_secs = 12;
+  bool trial_limit_reached = 13;
+  // Coordinator package version (e.g. "0.1.0"); omitted by older coordinators.
+  optional string coordinator_version = 14;
+  optional string latest_client_version = 15;
+  optional string min_client_version = 16;
+}
+
+service IdentityService {
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse);
+}
+
+message TokenRecordProto {
+  string token_id = 1;
+  TokenRole role = 2;
+  string tenant_id = 3;
+  repeated string allowed_pools = 4;
+  optional string worker_id_prefix = 5;
+  optional TenantQuotasProto quotas = 6;
+  uint64 created_at_unix_secs = 7;
+  optional uint64 expires_at_unix_secs = 8;
+  optional uint64 revoked_at_unix_secs = 9;
+  string label = 10;
+  string token_hint = 11;
+  optional uint64 last_used_unix_secs = 12;
+}
+
+message CreateTokenRequest {
+  TokenRole role = 1;
+  string tenant_id = 2;
+  repeated string allowed_pools = 3;
+  optional string worker_id_prefix = 4;
+  optional TenantQuotasProto quotas = 5;
+  optional uint64 expires_at_unix_secs = 6;
+  string label = 7;
+}
+
+message CreateTokenResponse {
+  TokenRecordProto record = 1;
+  string plaintext_token = 2;
+}
+
+message ListTokensRequest {
+  bool include_revoked = 1;
+  optional string tenant_id = 2;
+  optional TokenRole role = 3;
+}
+
+message ListTokensResponse {
+  repeated TokenRecordProto tokens = 1;
+}
+
+message RevokeTokenRequest {
+  string token_id = 1;
+}
+
+message RevokeTokenResponse {
+  bool revoked = 1;
+}
+
+message RotateTokenRequest {
+  string token_id = 1;
+  optional uint64 expires_at_unix_secs = 2;
+}
+
+message RotateTokenResponse {
+  TokenRecordProto record = 1;
+  string plaintext_token = 2;
+}
+
+message UpdateTenantQuotasRequest {
+  string tenant_id = 1;
+  TenantQuotasProto quotas = 2;
+}
+
+message UpdateTenantQuotasResponse {
+  string tenant_id = 1;
+  TenantQuotasProto quotas = 2;
+  uint64 updated_active_tokens = 3;
+  bool suspended = 4;
+}
+
+message SetTenantSuspendedRequest {
+  string tenant_id = 1;
+  bool suspended = 2;
+}
+
+message SetTenantSuspendedResponse {
+  string tenant_id = 1;
+  bool suspended = 2;
+  uint64 canceled_waiters = 3;
+  uint64 released_session_leases = 4;
+}
+
+message WorkerAdminInfo {
+  string worker_id = 1;
+  string pool = 2;
+  uint32 cpu_cores = 3;
+  uint32 max_concurrent_jobs = 4;
+  uint32 active_jobs = 5;
+  uint32 active_bitcode_tasks = 6;
+  uint32 occupied_slots = 7;
+  bool draining = 8;
+  uint64 connected_at_unix_secs = 9;
+  uint64 idle_since_unix_secs = 10;
+  string sandbox_mode = 11;
+}
+
+message ListWorkersRequest {}
+
+message ListWorkersResponse {
+  repeated WorkerAdminInfo workers = 1;
+  uint64 wait_queue_depth = 2;
+  uint64 dispatchable_wait_queue_depth = 3;
+  uint64 ready_occupied_slots = 4;
+}
+
+message DrainWorkerRequest {
+  string worker_id = 1;
+}
+
+message DrainWorkerResponse {
+  bool found = 1;
+  bool draining = 2;
+  uint32 active_jobs = 3;
+  uint32 active_bitcode_tasks = 4;
+}
+
+enum AdminEventSeverity {
+  ADMIN_EVENT_SEVERITY_UNSPECIFIED = 0;
+  ADMIN_EVENT_SEVERITY_WARN = 1;
+  ADMIN_EVENT_SEVERITY_ERROR = 2;
+  ADMIN_EVENT_SEVERITY_CRITICAL = 3;
+}
+
+enum AdminEventCategory {
+  ADMIN_EVENT_CATEGORY_UNSPECIFIED = 0;
+  ADMIN_EVENT_CATEGORY_WORKER_DISCONNECT = 1;
+  ADMIN_EVENT_CATEGORY_OOM_KILL = 2;
+  ADMIN_EVENT_CATEGORY_SANDBOX_ERROR = 3;
+  ADMIN_EVENT_CATEGORY_EXEC_ERROR = 4;
+  ADMIN_EVENT_CATEGORY_CAS_ERROR = 5;
+  ADMIN_EVENT_CATEGORY_SYSTEM = 6;
+}
+
+enum ActiveJobKind {
+  ACTIVE_JOB_KIND_UNSPECIFIED = 0;
+  ACTIVE_JOB_KIND_RUST = 1;
+  ACTIVE_JOB_KIND_C = 2;
+  ACTIVE_JOB_KIND_CGU_SHARD = 3;
+}
+
+message AdminEventProto {
+  uint64 id = 1;
+  uint64 unix_secs = 2;
+  AdminEventSeverity severity = 3;
+  AdminEventCategory category = 4;
+  optional string worker_id = 5;
+  optional string tenant_id = 6;
+  optional string crate_name = 7;
+  string message = 8;
+}
+
+message ActiveJobAdminInfo {
+  string job_id = 1;
+  string worker_id = 2;
+  string tenant_id = 3;
+  string label = 4;
+  ActiveJobKind kind = 5;
+  uint32 cpu_slots = 6;
+  uint64 started_at_unix_secs = 7;
+}
+
+message TenantAdminSummary {
+  string tenant_id = 1;
+  uint32 active_jobs = 2;
+  uint32 queued_jobs = 3;
+  uint64 private_cas_bytes = 4;
+  bool suspended = 5;
+  optional TenantQuotasProto quotas = 6;
+  uint64 trial_active_compile_ms = 7;
+}
+
+message PoolQueueDepth {
+  string pool = 1;
+  uint64 wait_queue_depth = 2;
+}
+
+message GetAdminOverviewRequest {}
+
+message GetAdminOverviewResponse {
+  uint64 coordinator_started_at_unix_secs = 1;
+  uint32 cluster_cores = 2;
+  uint64 ready_occupied_slots = 3;
+  uint64 wait_queue_depth = 4;
+  uint64 dispatchable_wait_queue_depth = 5;
+  repeated PoolQueueDepth pool_wait_queue_depths = 6;
+  repeated WorkerAdminInfo workers = 7;
+  repeated ActiveJobAdminInfo active_jobs = 8;
+  uint64 cas_bytes = 9;
+  uint64 cas_blobs = 10;
+  uint64 s3_cas_bytes = 11;
+  uint64 s3_cas_blobs = 12;
+  uint64 action_cache_hits = 13;
+  uint64 action_cache_misses = 14;
+  uint64 prewarm_pending = 15;
+  uint64 prewarm_leased = 16;
+  uint64 prewarm_completed = 17;
+  uint64 prewarm_failed = 18;
+  repeated TenantAdminSummary tenants = 19;
+}
+
+message ListAdminEventsRequest {
+  optional uint64 since_id = 1;
+  optional AdminEventSeverity min_severity = 2;
+  uint32 limit = 3;
+}
+
+message ListAdminEventsResponse {
+  repeated AdminEventProto events = 1;
+  uint64 coordinator_started_at_unix_secs = 2;
+  uint64 latest_event_id = 3;
+}
+
+message PurgeTenantCacheRequest {
+  string tenant_id = 1;
+}
+
+message PurgeTenantCacheResponse {
+  string tenant_id = 1;
+  uint64 rust_action_entries_deleted = 2;
+  uint64 c_action_entries_deleted = 3;
+  uint64 cas_visibility_entries_removed = 4;
+  uint64 cas_bytes_reclaimed = 5;
+  uint64 local_cas_blobs_deleted = 6;
+  uint64 s3_blobs_queued = 7;
+  uint64 skipped_pinned_blobs = 8;
+}
+
+service AdminService {
+  rpc CreateToken(CreateTokenRequest) returns (CreateTokenResponse);
+  rpc ListTokens(ListTokensRequest) returns (ListTokensResponse);
+  rpc RevokeToken(RevokeTokenRequest) returns (RevokeTokenResponse);
+  rpc RotateToken(RotateTokenRequest) returns (RotateTokenResponse);
+  rpc UpdateTenantQuotas(UpdateTenantQuotasRequest) returns (UpdateTenantQuotasResponse);
+  rpc SetTenantSuspended(SetTenantSuspendedRequest) returns (SetTenantSuspendedResponse);
+  rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc DrainWorker(DrainWorkerRequest) returns (DrainWorkerResponse);
+  rpc GetAdminOverview(GetAdminOverviewRequest) returns (GetAdminOverviewResponse);
+  rpc ListAdminEvents(ListAdminEventsRequest) returns (ListAdminEventsResponse);
+  rpc PurgeTenantCache(PurgeTenantCacheRequest) returns (PurgeTenantCacheResponse);
+}
+
+// --- Usage Service (M9d) ---
+
+message GetUsageRequest {
+  // Admin may specify any tenant_id; Tenant omits or must match own tenant_id.
+  optional string tenant_id = 1;
+  // Inclusive UTC epoch seconds filter on bucket_start_unix_secs (must be <= i64::MAX).
+  optional uint64 from_unix_secs = 2;
+  optional uint64 to_unix_secs = 3;
+  // Max hourly buckets to return (0 = server default 168 = 7 days; capped at 2160 = 90 days).
+  uint32 limit_buckets = 4;
+}
+
+message UsageBucketProto {
+  uint64 bucket_start_unix_secs = 1;
+  uint64 jobs_executed = 2;
+  uint64 jobs_failed = 3;
+  uint64 remote_cpu_ms = 4;
+  uint64 remote_wall_ms = 5;
+  uint64 private_ac_hits = 6;
+  uint64 public_ac_hits = 7;
+  uint64 ac_misses = 8;
+  uint64 c_ac_hits = 9;
+  uint64 cas_upload_bytes = 10;
+  uint64 cas_download_bytes = 11;
+  uint64 peak_private_cas_bytes = 12;
+  uint64 c_ac_misses = 13;
+  uint64 active_compile_ms = 14;
+}
+
+message GetUsageResponse {
+  string tenant_id = 1;
+  UsageBucketProto totals = 2;
+  repeated UsageBucketProto buckets = 3;
+  uint64 current_private_cas_bytes = 4;
+  uint64 current_private_cas_blobs = 5;
+  uint64 current_session_pinned_bytes = 6;
+  uint32 current_active_jobs = 7;
+  optional TenantQuotasProto quotas = 8;
+  uint64 trial_active_compile_ms = 9;
+  uint64 trial_max_active_compile_ms = 10;
+  uint64 trial_expires_at_unix_secs = 11;
+  bool trial_limit_reached = 12;
+}
+
+service UsageService {
+  rpc GetUsage(GetUsageRequest) returns (GetUsageResponse);
+}
+
+// --- Build Telemetry Service (M10b) ---
+
+enum BuildSourceProto {
+  BUILD_SOURCE_UNSPECIFIED = 0;
+  BUILD_SOURCE_LAPTOP = 1;
+  BUILD_SOURCE_GITHUB_ACTIONS = 2;
+}
+
+enum BuildStatusProto {
+  BUILD_STATUS_UNSPECIFIED = 0;
+  BUILD_STATUS_PASSED = 1;
+  BUILD_STATUS_FAILED = 2;
+}
+
+enum CrateKindProto {
+  CRATE_KIND_UNSPECIFIED = 0;
+  CRATE_KIND_LIB = 1;
+  CRATE_KIND_BIN = 2;
+  CRATE_KIND_TEST = 3;
+  CRATE_KIND_PROC_MACRO = 4;
+  CRATE_KIND_C_OBJECT = 5;
+  CRATE_KIND_CLIPPY = 6;
+  CRATE_KIND_RUSTDOC_TEST = 7;
+}
+
+enum CrateOutcomeProto {
+  CRATE_OUTCOME_UNSPECIFIED = 0;
+  CRATE_OUTCOME_REMOTE_HIT = 1;
+  CRATE_OUTCOME_REMOTE_MISS = 2;
+  CRATE_OUTCOME_SHARDED = 3;
+  CRATE_OUTCOME_LOCAL_FALLBACK = 4;
+  CRATE_OUTCOME_COMPILE_ERROR = 5;
+}
+
+message CrateSpanProto {
+  string crate_name = 1;
+  CrateKindProto kind = 2;
+  CrateOutcomeProto outcome = 3;
+  uint64 start_ms = 4;
+  uint64 duration_ms = 5;
+  uint64 estimated_local_ms = 6;
+  string fallback_reason = 7;
+  string stderr_snippet = 8;
+  string fix_hint = 9;
+  string target_triple = 10;
+  string link_mode = 11;
+  uint32 shadow_proc_macro_count = 12;
+  string offload_category = 13;
+  repeated uint32 dep_indices = 14;
+  uint64 upload_ms = 15;
+  uint64 queue_ms = 16;
+  uint64 compile_ms = 17;
+  uint64 download_ms = 18;
+  uint64 download_bytes = 19;
+}
+
+message ReportBuildRequest {
+  string repo = 1;
+  string branch = 2;
+  string commit_sha = 3;
+  string command = 4;
+  BuildSourceProto source = 5;
+  BuildStatusProto status = 6;
+  uint64 started_at_unix_ms = 7;
+  uint64 wall_ms = 8;
+  uint64 estimated_local_ms = 9;
+  uint32 cache_hits = 10;
+  uint32 total_crates = 11;
+  uint64 thin_target_bytes_skipped = 12;
+  uint32 peak_cores = 13;
+  repeated CrateSpanProto spans = 14;
+  map<string, uint32> offload_category_counts = 15;
+  map<string, uint32> fallback_reason_counts = 16;
+  string client_version = 17;
+}
+
+message ReportBuildResponse {
+  string build_id = 1;
+}
+
+message BuildSummaryProto {
+  string build_id = 1;
+  string tenant_id = 2;
+  string repo = 3;
+  string branch = 4;
+  string commit_sha = 5;
+  string command = 6;
+  BuildSourceProto source = 7;
+  BuildStatusProto status = 8;
+  uint64 started_at_unix_ms = 9;
+  uint64 wall_ms = 10;
+  uint64 estimated_local_ms = 11;
+  uint32 cache_hits = 12;
+  uint32 total_crates = 13;
+  uint64 thin_target_bytes_skipped = 14;
+  uint32 peak_cores = 15;
+  map<string, uint32> offload_category_counts = 16;
+  map<string, uint32> fallback_reason_counts = 17;
+  string client_version = 18;
+}
+
+message BuildAggregatesProto {
+  uint64 total_builds = 1;
+  uint64 total_wall_ms = 2;
+  uint64 total_estimated_local_ms = 3;
+  uint64 total_thin_target_bytes_skipped = 4;
+  uint32 peak_burst_cores = 5;
+}
+
+message ListBuildsRequest {
+  // Admin may omit or pass empty tenant_id for cross-tenant listing; Tenant omits or must match own tenant_id.
+  optional string tenant_id = 1;
+  // Max builds to return (0 = default 50, capped at 200).
+  uint32 limit = 2;
+  // Optional inclusive UTC epoch ms filter for both builds list and rolling aggregates.
+  optional uint64 from_unix_ms = 3;
+  optional BuildStatusProto status = 4;
+  optional BuildSourceProto source = 5;
+  optional string query = 6;
+  // Opaque keyset pagination cursor returned by a previous ListBuildsResponse.next_cursor.
+  optional string cursor = 7;
+}
+
+message ListBuildsResponse {
+  repeated BuildSummaryProto builds = 1;
+  BuildAggregatesProto aggregates = 2;
+  // Opaque cursor to fetch the next page when has_more is true.
+  optional string next_cursor = 3;
+  bool has_more = 4;
+}
+
+message GetBuildRequest {
+  // Admin must supply non-empty tenant_id; Tenant omits or must match own tenant_id.
+  optional string tenant_id = 1;
+  string build_id = 2;
+}
+
+message GetBuildResponse {
+  BuildSummaryProto summary = 1;
+  repeated CrateSpanProto spans = 2;
+}
+
+service BuildTelemetryService {
+  rpc ReportBuild(ReportBuildRequest) returns (ReportBuildResponse);
+  rpc ListBuilds(ListBuildsRequest) returns (ListBuildsResponse);
+  rpc GetBuild(GetBuildRequest) returns (GetBuildResponse);
+}
+
+// --- Prewarm Service (Prewarmer / Admin -> Coordinator) ---
+
+message PrewarmSpecProto {
+  string spec_hash = 1;           // BLAKE3 hex key over canonical spec fields
+  string crate_name = 2;          // crates.io package name
+  string crate_version = 3;       // exact SemVer version
+  string rustc_release = 4;       // e.g. "1.100.0"
+  string target_triple = 5;       // e.g. "x86_64-unknown-linux-gnu"
+  string profile_preset = 6;      // "dev" | "release-unwind" | "release-abort"
+  repeated string features = 7;   // sorted enabled cargo features (<= 32)
+  uint64 demand_count = 8;        // how many tenant misses requested this spec
+  uint64 max_compile_ms = 9;      // highest observed orig_compile_ms
+  uint32 attempts = 10;           // prior prewarm attempts
+}
+
+message LeasePrewarmSpecsRequest {
+  uint32 limit = 1;               // 0 -> default 8, then clamped to 1..=32
+  uint64 lease_secs = 2;          // 0 -> default 600, then clamped to 60..=3600
+  string worker_id = 3;           // non-empty prewarmer daemon identifier (<= 128 bytes)
+  repeated string rustc_releases = 4; // optional filter (empty = any, max 32)
+  repeated string target_triples = 5; // optional filter (empty = any, max 32)
+}
+
+message LeasePrewarmSpecsResponse {
+  repeated PrewarmSpecProto specs = 1;
+}
+
+enum PrewarmReportOutcomeProto {
+  PREWARM_OUTCOME_UNSPECIFIED = 0;
+  PREWARM_OUTCOME_COMPLETED = 1;
+  PREWARM_OUTCOME_RETRYABLE_ERROR = 2;
+  PREWARM_OUTCOME_PERMANENT_ERROR = 3;
+}
+
+message ReportPrewarmResultRequest {
+  string spec_hash = 1;
+  string worker_id = 2;
+  PrewarmReportOutcomeProto outcome = 3;
+  string error_message = 4;       // scrubbed & UTF-8 truncated to <= 512 bytes
+  uint64 compile_ms = 5;
+}
+
+message ReportPrewarmResultResponse {
+  bool accepted = 1;
+}
+
+message GetPrewarmStatsRequest {}
+
+message GetPrewarmStatsResponse {
+  uint64 pending_count = 1;
+  uint64 leased_count = 2;
+  uint64 completed_count = 3;
+  uint64 failed_count = 4;
+  uint64 total_demand_events = 5;
+}
+
+service PrewarmService {
+  rpc LeasePrewarmSpecs(LeasePrewarmSpecsRequest) returns (LeasePrewarmSpecsResponse);
+  rpc ReportPrewarmResult(ReportPrewarmResultRequest) returns (ReportPrewarmResultResponse);
+  rpc GetPrewarmStats(GetPrewarmStatsRequest) returns (GetPrewarmStatsResponse);
+}

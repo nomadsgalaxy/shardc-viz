@@ -1,0 +1,15 @@
+# Example user unit. Copy the repo to ~/.local/share/shardc-viz, run ./setup.sh there, set the Environment lines
+# for your cluster, then: cp shardc-viz.service ~/.config/systemd/user/ && systemctl --user enable --now shardc-viz
+[Unit]
+Description=shardc cluster visualizer
+
+[Service]
+# Environment=SHARDC_COORDINATOR=10.0.0.5:9876
+# Environment=VIZ_LISTEN=0.0.0.0
+# Environment=VIZ_KNOWN_WORKERS=big-box:32,laptop:8
+ExecStart=%h/.local/share/shardc-viz/.venv/bin/python %h/.local/share/shardc-viz/server.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
