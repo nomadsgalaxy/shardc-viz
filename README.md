@@ -2,7 +2,7 @@
 
 A live dashboard for a self-hosted [shardc](https://github.com/cetra-ai/shardc) build cluster, down to each compile job. It also reads clusters that run [cratecrew](https://github.com/nomadsgalaxy/cratecrew), my fork of shardc, because the two speak the same protocol. The per-build cards still look for a command called `shardc`, so they stay empty for builds started with `cratecrew`. It shows which crate is building on which machine, how long it's been going against how long it usually takes, how full every worker's slots are, a timeline of the current build, and how far through the build you are.
 
-I wrote it because shardc 1.2.0 tells you very little about what the cluster is doing while a build runs. It's one small Python server plus a static page, and it reads everything from the coordinator's own gRPC API, so there's nothing to install on the workers.
+I wrote it because shardc 1.2.0 tells you very little about what the cluster is doing while a build runs. It's one small Python server plus a static page, and it reads everything from the coordinator's own gRPC API, so there's nothing you have to install on the workers. A small optional timer adds each machine's load, memory and disk.
 
 ![shardc-viz showing two builds running on a four-worker cluster, with made-up data](screenshot.png)
 
@@ -14,14 +14,14 @@ The page stays about one screen tall however long a build runs or however many e
 - **Recent builds:** the last 20 builds as small bars. The height is how long it took, the green part is the share that came from the cache, and a red cap means the build or some of its jobs failed. Hover for the numbers, click for the build. After a restart they're filled in from the reports the coordinator keeps.
 - **Overview strip:** workers online, busy worker slots, crates compiling on the client (and how many are paused), jobs queued, the cache hit rate since the oldest running build started, failed and requeued jobs, a line count for each log in `VIZ_SUMMARY_LOGS` over the last hour, and the slowest crate of the last day. Each cell opens the drawer behind it.
 - **Build queue:** if you put a queue in front of cargo (see below), who holds each slot, what that build is doing right now, and the next three in line. Click for the whole queue. The panel stays hidden without a queue.
-- **Machines:** the cargo client, the coordinator and every worker. Each square on a worker is one job slot: blue is busy, orange is a job running past its expected time. Dashed cards are offline workers, and workers offline for over an hour fold into one row of chips. When a build is running but the workers have nothing to do, the line at the top right says why.
+- **Machines:** the cargo client, the coordinator and every worker. Each square on a worker is one job slot: blue is busy, orange is a job running past its expected time. The line at the bottom is the machine's 1-minute load, memory used and total, and free disk, if it [reports them](#machine-load-memory-and-disk). Dashed cards are offline workers, and workers offline for over an hour fold into one row of chips. When a build is running but the workers have nothing to do, the line at the top right says why.
 - **Jobs:** every running job, grouped by machine, with its slots and `elapsed / expected`. The thin bar under each one fills toward the expected time. Failed and requeued jobs stay listed, plus the newest 8 finished ones per machine. Everything else from the build is on the timeline. Crates that compile on the client come first, marked when they're in `exclude_crates` or paused.
 - **Timeline:** one build, one lane per job slot, grouped by machine, with the client's own compiles on top. With several builds running, the buttons switch between them. The white tick on a running bar is when it should finish. Hover a bar for the numbers.
 - **Events and host logs:** OOM kills, exec errors and worker drops from the coordinator, plus WARN and ERROR lines from its log when the log file is there. Repeats of the same message on the same worker are one row with a count. The logs in `VIZ_SUMMARY_LOGS` get a row each with their newest line.
 
 On a phone the timeline and the events start folded, and the worker cards show a job count instead of the job names.
 
-Click anything (a job, a machine card, the coordinator, the cargo client, the build bar or a timeline bar) and a panel opens on the right with everything we know about it. It updates live, and Esc or a click outside closes it. It only shows fields the data really has: a machine shows its cores, max jobs, busy slots, speed score, rtt, toolchains, glibc, sandbox, connect time, its jobs done, failed and requeued, what's running on it and its recent drops. A job shows its machine, start, elapsed against expected and where that number came from, slots, attempt and why it was retried, and the error text if it was killed.
+Click anything (a job, a machine card, the coordinator, the cargo client, the build bar or a timeline bar) and a panel opens on the right with everything we know about it. It updates live, and Esc or a click outside closes it. It only shows fields the data really has: a machine shows its cores, max jobs, busy slots, load, memory, swap, free disk and how old those numbers are, speed score, rtt, toolchains, glibc, sandbox, connect time, its jobs done, failed and requeued, what's running on it and its recent drops. A job shows its machine, start, elapsed against expected and where that number came from, slots, attempt and why it was retried, and the error text if it was killed.
 
 ## Where the data comes from
 
@@ -49,7 +49,7 @@ From that, the server keeps its own job list. A job that leaves the running list
 
 To keep `/api/state` small during a long build, only running, failed and requeued jobs and the 40 newest finished ones come in full. The rest of the build's jobs come as short timeline spans. The page polls every second, or every 5 seconds while its tab is hidden.
 
-The token never leaves the server. The browser only ever gets `/api/state`, and commands and log lines are cleaned up first: home folders become `~`, values of environment variables and of options that look like secrets become `…`, and long commands are cut. That's pattern matching, so don't rely on it to catch every secret.
+The browser never gets the token. It only ever gets `/api/state`, and commands and log lines are cleaned up first: home folders become `~`, values of environment variables and of options that look like secrets become `…`, and long commands are cut. That's pattern matching, so don't rely on it to catch every secret.
 
 ## Running it
 
@@ -64,7 +64,23 @@ SHARDC_TOKEN_FILE=$PWD/token SHARDC_COORDINATOR=10.0.0.5:9876 .venv/bin/python s
 
 Then open http://127.0.0.1:9877/. To keep it running, `shardc-viz.service` is an example systemd user unit.
 
-The coordinator is plain gRPC over HTTP here (no TLS), so keep the token and the dashboard on a network you trust. Anyone who can open the page sees your crate names, worker names and build commands.
+The coordinator is plain gRPC over HTTP here (no TLS), so keep the token and the dashboard on a network you trust. Anyone who can open the page sees your crate names, worker names, build commands and how loaded each machine is.
+
+## Machine load, memory and disk
+
+The coordinator doesn't know how loaded a machine is, so each machine can post that itself. `push-resources.sh` reads `/proc/loadavg`, `/proc/meminfo` and `df` for your home folder, and posts them to `/api/resources` with the coordinator's bearer token. `shardc-viz-resources.timer` runs it every 20 seconds. It needs `curl`, and Linux on the worker.
+
+On each worker, copy `push-resources.sh` to `~/.local/share/shardc-viz/`, set the `Environment` lines in `shardc-viz-resources.service`, then:
+
+```sh
+cp shardc-viz-resources.service shardc-viz-resources.timer ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now shardc-viz-resources.timer
+```
+
+`VIZ_URL` is the dashboard's address, and `VIZ_WORKER` has to match the worker's name in shardc. `SHARDC_TOKEN_FILE` is the token file on that machine, `~/.config/shardc/token` if you leave it out. A name that isn't in `VIZ_KNOWN_WORKERS` or connected to the coordinator is ignored, so check the spelling if a card keeps saying "Nothing reported".
+
+The dashboard keeps one sample per worker, in memory. After 2 minutes without a new one, the line dims and says when it was taken. A failed post is quiet and the next run tries again. In an LXC container the load can be the whole host's, because that's what `/proc/loadavg` shows there unless `lxcfs` is set up to change it.
 
 ## Showing a build queue
 
@@ -102,7 +118,7 @@ When the coordinator is down or restarting, the header turns red and says so, ru
 
 ## Testing
 
-`.venv/bin/python test_server.py` checks the build tracking, the queue and the clean-up of commands against a made-up `/proc`. It doesn't need a coordinator.
+`.venv/bin/python test_server.py` checks the build tracking, the queue and the clean-up of commands against a made-up `/proc`, and posts samples to `/api/resources`. It doesn't need a coordinator.
 
 ## Restyling
 

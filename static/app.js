@@ -48,6 +48,25 @@ function workerList(){
   });
 }
 
+// ---------- machine resources ----------
+const STALE = 120;  // seconds until a machine's sample is old
+const gb = b => (b/1e9).toFixed(0);
+// one line on the card. The <u> words drop out on narrow cards and old samples, see style.css
+function resourceLine(id){
+  const r = S?.resources?.[id];
+  if (!r) return { cls:" stale", html:"Nothing reported", text:"no load, memory or disk reported" };
+  const stale = nowS()-r.sampled_at > STALE, at = new Date(r.sampled_at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"});
+  return { cls: stale ? " stale" : "",
+    html: `${stale?`Taken ${at} · `:""}<u>load </u>${r.load1.toFixed(1)} · ${gb(r.mem_used_bytes)}/${gb(r.mem_total_bytes)}<u> GB memory</u> · ${gb(r.disk_free_bytes)} GB free`,
+    text: `${stale?`taken ${at}, `:""}load ${r.load1.toFixed(1)}, ${gb(r.mem_used_bytes)} of ${gb(r.mem_total_bytes)} GB memory used, ${gb(r.disk_free_bytes)} GB disk free` };
+}
+function resourceRows(id){
+  const r = S?.resources?.[id];
+  return r ? [["load, 1 min", r.load1.toFixed(2)], ["memory", `${fmtB(r.mem_used_bytes)} of ${fmtB(r.mem_total_bytes)} used`], ["swap used", fmtB(r.swap_used_bytes)],
+    ["disk free", fmtB(r.disk_free_bytes)], ["sampled", `${dur(Math.max(0, nowS()-r.sampled_at))} ago <span class="dim">(${new Date(r.sampled_at*1000).toLocaleString()})</span>`]]
+    : [["load, memory, disk", "nothing reported"]];
+}
+
 // ---------- rendering ----------
 function render(){
   const focused = document.activeElement;
@@ -171,13 +190,15 @@ function renderNodes(){
     const over = w.running.filter(isOver).reduce((sum,j)=>sum+Number(j.slots),0);
     const dropped = (S.events||[]).some(e=>e.worker_id===w.id && e.category==="worker_disconnect");
     const status = downSince ? "Unknown" : !w.online ? (dropped ? "Dropped" : "Offline") : w.o?.draining ? "Draining" : occupied ? "Compiling" : "Ready";
+    const res = resourceLine(w.id);
     const cells = Array.from({length:w.max}, (_,i)=>`<i class="${!w.online?"off":i<over?"over":i<occupied?"on":""}"></i>`).join("");
     return `<article class="machine${w.online?"":" offline"}${occupied && w.online?" busy":""}${pick("worker",w.id)}" data-worker="${esc(w.id)}">
-      <button class="machine-summary" data-kind="worker" data-id="${esc(w.id)}" aria-label="${esc(w.id)}: ${status}, ${w.online?occupied+" of "+w.max+" slots busy":"capacity "+w.max+" slots"}">
+      <button class="machine-summary" data-kind="worker" data-id="${esc(w.id)}" aria-label="${esc(w.id)}: ${status}, ${w.online?occupied+" of "+w.max+" slots busy":"capacity "+w.max+" slots"}, ${res.text}">
         <span class="machine-title">${esc(w.id)}<span class="machine-state">${status}</span></span>
         <span class="slots" aria-hidden="true">${cells}</span>
         <span class="capacity"><b>${w.online?occupied:"–"}<span> / ${w.max}</span></b><span>slots busy</span></span>
         <span class="load-track" aria-hidden="true"><i style="width:${w.online?Math.min(100,occupied/w.max*100):0}%"></i></span>
+        <span class="resources oneline${res.cls}" title="${res.text}">${res.html}</span>
       </button>
       <div class="machine-jobs">${w.online && w.running.length ? w.running.slice(0,2).map(j=>`<button class="mini-job${isOver(j)?" over":""}${pick("job",j.id)}" data-kind="job" data-id="${esc(j.id)}"><span>${esc(j.crate)}</span><small>${dur(elapsed(j))}</small></button>`).join("")+`<button class="more-jobs${w.running.length>2?"":" narrow-only"}" data-kind="worker" data-id="${esc(w.id)}"><span class="wide">+${w.running.length-2} more jobs</span><span class="narrow">${w.running.length} running</span></button>` : `<span class="machine-idle">${downSince?"Waiting for connection":w.online?"Ready for work":seen[w.id].last?"Seen "+ago(seen[w.id].last/1000):"Not connected"}</span>`}</div>
     </article>`;
@@ -334,6 +355,7 @@ function detailsWorker(id){
     ["cores", s.cpu_cores ?? o.cpu_cores ?? seen[id].cores],
     ["max jobs", w.max],
     ["slots busy", w.online ? `${o.occupied_slots||0} / ${w.max}` : null],
+    ...resourceRows(id),
     ["bitcode tasks", o.active_bitcode_tasks || null],
     ["speed score", s.speed_score!=null ? (+s.speed_score).toFixed(2) : null],
     ["rtt", s.rtt_ms!=null ? (+s.rtt_ms).toFixed(1)+" ms" : null],

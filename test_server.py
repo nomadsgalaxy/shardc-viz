@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Self-check for the build tracking: .venv/bin/python test_server.py (after ./setup.sh)."""
-import os, tempfile, time
+import http.client, os, tempfile, threading, time
 
 tmp = tempfile.TemporaryDirectory()
 os.mkdir(tmp.name + "/queue")
 for name in ("one", "two", "free", "client.toml"):
     open("%s/%s" % (tmp.name, name), "w").write('[client]\nexclude_crates = ["app"]\n' if name == "client.toml" else "")
-os.environ.update(VIZ_HISTORY=tmp.name + "/history.json", SHARDC_CRATE_TIMES="", SHARDC_CONFIG=tmp.name + "/client.toml", VIZ_QUEUE_DIR=tmp.name + "/queue",
+os.environ.update(SHARDC_TOKEN_FILE=tmp.name + "/token", SHARDC_COORDINATOR="127.0.0.1:1", VIZ_KNOWN_WORKERS="big-box:32",
+                  VIZ_HISTORY=tmp.name + "/history.json", SHARDC_CRATE_TIMES="", SHARDC_CONFIG=tmp.name + "/client.toml", VIZ_QUEUE_DIR=tmp.name + "/queue",
                   VIZ_SLOT_LOCKS=",".join("%s=%s/%s" % (n, tmp.name, n) for n in ("one", "two", "free")))
 import server as s  # noqa: E402
 
@@ -121,7 +122,7 @@ assert s.hist["local"]["app (test)"] == [893, 1]
 # each slot ends on its own and gets its own entry; the client's report then replaces the guessed counts
 s.on_procs([c for c in clients if c["id"] == two], [], [], NOW + 5)
 assert [b["slot"] for b in s.hist["builds"]] == ["one"] and list(s.builds) == [two]
-s.call = lambda *a, **k: {"spans": [{"crate_name": "app", "outcome": "CRATE_OUTCOME_LOCAL_FALLBACK", "start_ms": "0", "duration_ms": "904000"}]}
+real_call, s.call = s.call, lambda *a, **k: {"spans": [{"crate_name": "app", "outcome": "CRATE_OUTCOME_LOCAL_FALLBACK", "start_ms": "0", "duration_ms": "904000"}]}
 s.on_builds({"builds": [report("r1", NOW - 899, "cargo test -p app", 12, 5, 3), report("r0", NOW - 5000, "cargo check", 4, 4, 0)]})
 assert [(b.get("report"), b["slot"], b["done"], b["local"], b["hits"]) for b in s.hist["builds"]] == [("r0", None, 0, 0, 4), ("r1", "one", 4, 3, 5)]
 assert s.hist["builds"][1]["command"].endswith("--exact a") and s.last_build["hits"] == 5
@@ -151,4 +152,39 @@ for i in range(s.KEEP_BUILDS + 5):
 assert len(s.hist["builds"]) == s.KEEP_BUILDS
 s.save_hist()
 assert s.json.load(open(s.HISTORY)) == s.json.loads(s.json.dumps(s.hist))
+
+# /api/resources, over HTTP and with the coordinator down: the sample still reaches /api/state
+web = s.ThreadingHTTPServer(("127.0.0.1", 0), s.Handler)
+threading.Thread(target=web.serve_forever, daemon=True).start()
+
+
+def request(method, path, body=None, token="secret"):
+    c = http.client.HTTPConnection("127.0.0.1", web.server_port, timeout=5)
+    c.request(method, path, body if body is None or isinstance(body, str) else s.json.dumps(body), {"Authorization": "Bearer " + token})
+    r = c.getresponse()
+    return r.status, r.read()
+
+
+sample = {"load1": 1.5, "mem_used_bytes": 4e9, "mem_total_bytes": 16e9, "swap_used_bytes": 0, "disk_free_bytes": 9e10, "sampled_at": NOW - 5}
+assert request("POST", "/api/resources", {"worker": "big-box", **sample})[0] == 401, "no token file: nobody gets in"
+open(s.TOKEN, "w").write("\n")
+assert request("POST", "/api/resources", {"worker": "big-box", **sample}, "")[0] == 401, "nor with an empty one"
+open(s.TOKEN, "w").write("secret\n")
+assert request("POST", "/api/resources", {"worker": "big-box", **sample}, "wrong")[0] == 401 and not s.state["resources"]
+assert request("POST", "/api/resources", {"worker": "stranger", **sample})[0] == 204 and not s.state["resources"]
+for bad in ("junk", "[]", "{}", {"worker": "big-box", **sample, "load1": float("nan")}, {"worker": "big-box", **sample, "load1": "1"},
+            {"worker": ["big-box"], **sample}, {"worker": "big-box", **sample, "pad": "x" * 5000}):
+    assert request("POST", "/api/resources", bad)[0] == 400 and not s.state["resources"], bad
+assert request("POST", "/api/other", {"worker": "big-box", **sample})[0] == 404
+assert request("POST", "/api/resources", {"worker": "big-box", **sample, "sampled_at": NOW + 9999})[0] == 204
+assert s.state["resources"]["big-box"]["sampled_at"] <= time.time(), "a clock that's ahead"
+assert request("POST", "/api/resources", {"worker": "big-box", **sample})[0] == 204
+s.call = real_call
+threading.Thread(target=s.poll, daemon=True).start()
+for _ in range(100):
+    st = s.json.loads(request("GET", "/api/state")[1])
+    if "resources" in st:
+        break
+    time.sleep(0.1)
+assert st["resources"] == {"big-box": sample} and not st["ok"], st
 print("ok")
