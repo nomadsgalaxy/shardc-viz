@@ -1,0 +1,9 @@
+[Unit]
+Description=Post this machine's load, memory and disk to shardc-viz every 20 seconds
+
+[Timer]
+OnCalendar=*:*:0/20
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

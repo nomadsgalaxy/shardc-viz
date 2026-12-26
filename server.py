@@ -19,10 +19,12 @@ one line per finished remote job (crate, worker, seconds), one per crate of each
 (remote_hit, remote_miss, local_fallback...), worker joins and leaves, admin events and a line per build window.
 /api/summary has the slowest crates of the last day, plus the tail of any extra logs named in VIZ_SUMMARY_LOGS.
 
-The bearer token stays on this box: the browser only ever sees /api/state.
+Each machine can also post its load, memory and disk to /api/resources (push-resources.sh), with the same bearer token.
+
+The browser never gets the bearer token: it only ever sees /api/state.
 Settings are environment variables; see the README.
 """
-import calendar, glob, json, os, re, sys, threading, time
+import calendar, glob, hmac, json, math, os, re, sys, threading, time
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -60,10 +62,12 @@ KEEP_BUILDS = 30    # finished builds kept for the recent-builds strip
 KEEP_SLOW = 200     # slowest compiles of the last day kept in history.json
 KEEP_LOCAL = 500    # crates with a learned local compile time
 KEEP_WAITING = 50   # waiting builds sent to the page
+RESOURCES = ("load1", "mem_used_bytes", "mem_total_bytes", "swap_used_bytes", "disk_free_bytes", "sampled_at")
 KEEP_JOBS = 8000    # finished jobs kept in memory, whatever the builds do
 
 lock = threading.Lock()
-state = {"ok": False, "error": "starting", "at": 0, "coordinator": COORD, "known_workers": KNOWN_WORKERS}
+state = {"ok": False, "error": "starting", "at": 0, "coordinator": COORD, "known_workers": KNOWN_WORKERS,
+         "resources": {}}   # resources: worker -> its latest sample, see on_resources
 jobs = {}           # job_id -> job dict (see on_overview)
 events = []         # newest last, capped
 # work: crate -> [EWMA seconds x speed score, samples]; local: the same for compiles on this box, without the speed;
@@ -714,6 +718,26 @@ def summary():
     return {**{name: tail_lines(path, 20) for name, path in SUMMARY_LOGS.items()}, "slowest_crates_24h": slow}
 
 
+def on_resources(sample):
+    """Keep a machine's latest load, memory and disk. Names that aren't one of our workers are ignored."""
+    worker, values = sample["worker"], {k: sample[k] for k in RESOURCES}
+    # NaN and Infinity get through json.loads, and would make /api/state invalid for the browser
+    if not isinstance(worker, str) or not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in values.values()):
+        raise ValueError("bad sample")
+    values["sampled_at"] = min(values["sampled_at"], time.time())   # a clock that runs ahead can't keep a sample fresh
+    with lock:
+        if worker in KNOWN_WORKERS or any(w["worker_id"] == worker for w in (state.get("status") or {}).get("workers", [])):
+            state["resources"][worker] = values
+
+
+def token_ok(header):
+    try:
+        token = open(TOKEN).read().strip()
+    except OSError:
+        return False
+    return bool(token) and hmac.compare_digest((header or "").encode(), ("Bearer " + token).encode())
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *a, **kw):
         super().__init__(*a, directory=os.path.join(HERE, "static"), **kw)
@@ -729,6 +753,21 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/api/resources":
+            return self.send_error(404)
+        if not token_ok(self.headers.get("Authorization")):
+            return self.send_error(401)
+        try:
+            size = int(self.headers.get("Content-Length") or 0)
+            if not 0 < size <= 4096:
+                raise ValueError("bad size")
+            on_resources(json.loads(self.rfile.read(size)))
+        except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
+            return self.send_error(400)
+        self.send_response(204)
+        self.end_headers()
 
     def end_headers(self):
         if not self.path.startswith("/api/"):

@@ -1,0 +1,13 @@
+# Example user unit for each worker machine. Copy push-resources.sh to ~/.local/share/shardc-viz, set the Environment lines,
+# then: cp shardc-viz-resources.* ~/.config/systemd/user/ && systemctl --user enable --now shardc-viz-resources.timer
+[Unit]
+Description=Post this machine's load, memory and disk to shardc-viz
+
+[Service]
+Type=oneshot
+Environment=VIZ_URL=http://10.0.0.5:9877
+Environment=VIZ_WORKER=big-box
+# Environment=SHARDC_TOKEN_FILE=%h/.config/shardc/token
+ExecStart=%h/.local/share/shardc-viz/push-resources.sh
+# Keeps "Starting..." and "Finished..." out of the journal every 20 seconds
+LogLevelMax=notice
