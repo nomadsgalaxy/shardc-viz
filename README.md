@@ -1,6 +1,6 @@
 # shardc-viz
 
-A live dashboard for a self-hosted [shardc](https://github.com/cetra-ai/shardc) build cluster, down to each compile job. It shows which crate is building on which machine, how long it's been going against how long it usually takes, how full every worker's slots are, a timeline of the current build, and how far through the build you are.
+A live dashboard for a self-hosted [shardc](https://github.com/cetra-ai/shardc) build cluster, down to each compile job. It also reads clusters that run [cratecrew](https://github.com/nomadsgalaxy/cratecrew), my fork of shardc, because the two speak the same protocol. The per-build cards still look for a command called `shardc`, so they stay empty for builds started with `cratecrew`. It shows which crate is building on which machine, how long it's been going against how long it usually takes, how full every worker's slots are, a timeline of the current build, and how far through the build you are.
 
 I wrote it because shardc 1.2.0 tells you very little about what the cluster is doing while a build runs. It's one small Python server plus a static page, and it reads everything from the coordinator's own gRPC API, so there's nothing to install on the workers.
 
